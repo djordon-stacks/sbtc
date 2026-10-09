@@ -18,6 +18,7 @@ use blockstack_lib::chainstate::stacks::{
     TransactionSpendingCondition, TransactionVersion,
 };
 use clap::{Args, Parser, Subcommand};
+use clarity::codec::StacksMessageCodec as _;
 use clarity::consts::{CHAIN_ID_MAINNET, CHAIN_ID_TESTNET};
 use clarity::util::secp256k1::MessageSignature;
 use clarity::vm::ClarityName;
@@ -33,9 +34,10 @@ use emily_client::{
         configuration::{ApiKey, Configuration as EmilyConfig},
         deposit_api,
     },
-    models::CreateDepositRequestBody,
+    models::{CreateDepositRequestBody, DepositVersion},
 };
-use sbtc::deposits::{DepositScriptInputs, ReclaimScriptInputs};
+use sbtc::SignerKeySet;
+use sbtc::deposits::{DepositScriptInputs, DepositScriptInputsV2, ReclaimScriptInputs};
 use secp256k1::SECP256K1;
 use signer::config::Settings;
 use signer::context::Context as SignerCtx;
@@ -84,6 +86,8 @@ enum Error {
     InvalidDeployer(String),
     #[error("missing aggregate key in contract")]
     MissingAggregateKeyInContract,
+    #[error("missing signer set in contract")]
+    MissingSignerSetInContract,
     #[error("bitcoin address from script error: {0}")]
     AddressFromBitcoinScript(#[from] bitcoin::address::FromScriptError),
     #[error("failed to generate address from public key")]
@@ -160,6 +164,10 @@ struct DepositArgs {
     /// The beneficiary Stacks address to receive the deposit in sBTC.
     #[clap(default_value = DEMO_STACKS_ADDR)]
     recipient: String,
+    /// Create a v2 deposit, locked by the key set derived from the signer
+    /// set and threshold in the registry.
+    #[clap(long)]
+    v2: bool,
 }
 
 #[derive(Debug, Args)]
@@ -359,7 +367,7 @@ fn get_stacks_client(settings: &Settings) -> StacksClient {
 }
 
 async fn exec_deposit(ctx: &Context, args: DepositArgs) -> Result<(), Error> {
-    let (unsigned_tx, deposit_script, reclaim_script) =
+    let (unsigned_tx, deposit_script, reclaim_script, v2_recipient) =
         create_bitcoin_deposit_transaction(ctx, &args).await?;
 
     let txid = unsigned_tx.compute_txid();
@@ -377,11 +385,14 @@ async fn exec_deposit(ctx: &Context, args: DepositArgs) -> Result<(), Error> {
         CreateDepositRequestBody {
             bitcoin_tx_output_index: 0,
             bitcoin_txid: txid.to_string(),
-            deposit_script: deposit_script.deposit_script().to_hex_string(),
+            deposit_script: deposit_script.to_hex_string(),
             reclaim_script: reclaim_script.reclaim_script().to_hex_string(),
             transaction_hex: serialize_hex(&unsigned_tx),
-            recipient: None,
-            max_fee: None,
+            // A v2 deposit script only commits to the recipient and max
+            // fee, so Emily needs them alongside the script.
+            max_fee: v2_recipient.as_ref().map(|_| Some(args.max_fee)),
+            recipient: v2_recipient
+                .map(|recipient| Some(hex::encode(recipient.serialize_to_vec()))),
         },
     )
     .await
@@ -429,12 +440,15 @@ async fn exec_reclaim(ctx: &Context, args: ReclaimArgs) -> Result<(), Error> {
         let private_key = PrivateKey::from_str(&args.private_key)?;
         let keypair = secp256k1::Keypair::from_secret_key(SECP256K1, &private_key.into());
 
+        let script_pubkey = match deposit.version {
+            Some(DepositVersion::V2) => {
+                sbtc::deposits::to_v2_script_pubkey(deposit_script.clone(), reclaim_script.clone())
+            }
+            _ => sbtc::deposits::to_script_pubkey(deposit_script.clone(), reclaim_script.clone()),
+        };
         let prevout = TxOut {
             value: Amount::from_sat(deposit.amount),
-            script_pubkey: sbtc::deposits::to_script_pubkey(
-                deposit_script.clone(),
-                reclaim_script.clone(),
-            ),
+            script_pubkey,
         };
 
         // Sign logic from reclaiming_rejected_deposits test
@@ -450,7 +464,13 @@ async fn exec_reclaim(ctx: &Context, args: ReclaimArgs) -> Result<(), Error> {
         witness_data.push(signature.serialize().to_vec());
     }
 
-    let control_block = sbtc::deposits::to_taproot(deposit_script, reclaim_script.clone())
+    let taproot = match deposit.version {
+        Some(DepositVersion::V2) => {
+            sbtc::deposits::to_v2_taproot(deposit_script, reclaim_script.clone())
+        }
+        _ => sbtc::deposits::to_taproot(deposit_script, reclaim_script.clone()),
+    };
+    let control_block = taproot
         .control_block(&(reclaim_script.clone(), LeafVersion::TapScript))
         .expect("reclaim script must be present in the deposit taproot tree");
     witness_data.push(reclaim_script.to_bytes());
@@ -616,22 +636,54 @@ fn address_to_clarity_arg(addr: &Address) -> (u8, Vec<u8>) {
     (version, bytes.to_vec())
 }
 
+/// Create the deposit transaction, returning it along with its deposit
+/// and reclaim scripts, and the recipient if this is a v2 deposit.
 async fn create_bitcoin_deposit_transaction(
     ctx: &Context,
     args: &DepositArgs,
-) -> Result<(Transaction, DepositScriptInputs, ReclaimScriptInputs), Error> {
-    let aggregate_key = ctx
-        .get_current_aggregate_key()
-        .await?
-        .ok_or(Error::MissingAggregateKeyInContract)?;
+) -> Result<
+    (
+        Transaction,
+        ScriptBuf,
+        ReclaimScriptInputs,
+        Option<PrincipalData>,
+    ),
+    Error,
+> {
+    let recipient = PrincipalData::Standard(StandardPrincipalData::from(
+        StacksAddress::from_string(&args.recipient)
+            .ok_or(Error::InvalidStacksAddress(args.recipient.clone()))?,
+    ));
 
-    let deposit_script = DepositScriptInputs {
-        signers_public_key: aggregate_key.into(),
-        max_fee: args.max_fee,
-        recipient: PrincipalData::Standard(StandardPrincipalData::from(
-            StacksAddress::from_string(&args.recipient)
-                .ok_or(Error::InvalidStacksAddress(args.recipient.clone()))?,
-        )),
+    let (deposit_script, v2_recipient) = if args.v2 {
+        let signer_set_info = ctx
+            .stacks_client
+            .get_current_signer_set_info(&ctx.deployer)
+            .await?
+            .ok_or(Error::MissingSignerSetInContract)?;
+        let public_keys = signer_set_info.signer_set.iter().map(Into::into);
+        let signer_key_set =
+            SignerKeySet::derive(public_keys, signer_set_info.signatures_required)?;
+        println!("v2 key set id: {}", signer_key_set.id());
+
+        let deposit_script = DepositScriptInputsV2 {
+            signer_key_set,
+            recipient: recipient.clone(),
+            max_fee: args.max_fee,
+        };
+        (deposit_script.deposit_script(), Some(recipient))
+    } else {
+        let aggregate_key = ctx
+            .get_current_aggregate_key()
+            .await?
+            .ok_or(Error::MissingAggregateKeyInContract)?;
+
+        let deposit_script = DepositScriptInputs {
+            signers_public_key: aggregate_key.into(),
+            max_fee: args.max_fee,
+            recipient,
+        };
+        (deposit_script.deposit_script(), None)
     };
 
     let public_key: secp256k1::PublicKey =
@@ -649,20 +701,24 @@ async fn create_bitcoin_deposit_transaction(
         &ctx.bitcoin_client,
         TxOut {
             value: Amount::from_sat(args.amount),
-            script_pubkey: sbtc::deposits::to_script_pubkey(
-                deposit_script.deposit_script(),
-                reclaim_script.reclaim_script(),
-            ),
+            script_pubkey: if args.v2 {
+                sbtc::deposits::to_v2_script_pubkey(
+                    deposit_script.clone(),
+                    reclaim_script.reclaim_script(),
+                )
+            } else {
+                sbtc::deposits::to_script_pubkey(
+                    deposit_script.clone(),
+                    reclaim_script.reclaim_script(),
+                )
+            },
         },
         Amount::from_sat(153),
     )?;
 
     println!(
         "deposit script: {}",
-        deposit_script
-            .deposit_script()
-            .as_bytes()
-            .to_lower_hex_string()
+        deposit_script.as_bytes().to_lower_hex_string()
     );
     println!(
         "reclaim script: {}",
@@ -672,7 +728,7 @@ async fn create_bitcoin_deposit_transaction(
             .to_lower_hex_string()
     );
 
-    Ok((unsigned_tx, deposit_script, reclaim_script))
+    Ok((unsigned_tx, deposit_script, reclaim_script, v2_recipient))
 }
 
 fn get_transaction(

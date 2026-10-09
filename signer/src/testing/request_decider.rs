@@ -160,7 +160,6 @@ where
         let other_signer = wan_network.connect(&ctx2);
 
         let mut network_rx = other_signer.spawn();
-        let mut signal_rx = self.context.get_signal_receiver();
 
         let event_loop_harness = RequestDeciderEventLoopHarness::create(
             self.context.clone(),
@@ -171,7 +170,7 @@ where
             coordinator_signer_info.signer_private_key,
         );
 
-        let handle = event_loop_harness.start();
+        let mut handle = event_loop_harness.start();
 
         let signer_set = &coordinator_signer_info.signer_public_keys;
         let test_data = self.generate_test_data(&mut rng, signer_set);
@@ -205,6 +204,17 @@ where
         )
         .await;
 
+        let context_window_block_hashes =
+            Self::extract_context_window_block_hashes(&db, self.context_window)
+                .await
+                .into_iter()
+                .collect::<HashSet<_>>();
+        let pending_deposits_count = test_data
+            .bitcoin_transactions
+            .iter()
+            .filter(|tx| context_window_block_hashes.contains(&tx.block_hash))
+            .count() as u16;
+
         handle
             .context
             .signal(SignerSignal::Event(SignerEvent::BitcoinBlockObserved(
@@ -212,22 +222,14 @@ where
             )))
             .expect("failed to send signal");
 
-        tokio::time::timeout(Duration::from_secs(10), async move {
-            while !matches!(
-                signal_rx.recv().await,
-                Ok(SignerSignal::Event(SignerEvent::RequestDecider(
-                    RequestDeciderEvent::PendingDepositRequestRegistered
-                )))
-            ) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("timeout");
-
-        // TODO: Figure out the race condition in the `should_store_decisions_for_pending_deposit_requests`
-        // integration test.
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        handle
+            .wait_for_events(
+                RequestDeciderEvent::PendingDepositRequestRegistered,
+                pending_deposits_count,
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("timed out waiting for pending deposit decisions");
 
         Self::assert_only_deposit_requests_in_context_window_has_decisions(
             &handle.context.get_storage(),

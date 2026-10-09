@@ -444,6 +444,10 @@ textarea::placeholder {
   font-size: 1.25rem;
   letter-spacing: -0.025em;
 }
+.result-chips {
+  display: flex;
+  gap: 7px;
+}
 .network-chip {
   border: 1px solid rgba(255, 255, 255, 0.25);
   border-radius: 999px;
@@ -553,6 +557,7 @@ details[open] .details-indicator::before {
   max-height: 92px;
   overflow: auto;
   overflow-wrap: anywhere;
+  white-space: pre-wrap;
   color: #dce4f9;
   font-size: 0.68rem;
   line-height: 1.5;

@@ -3,6 +3,7 @@ packages:
   - 'emily/cdk'
   - 'blocklist-openapi-gen'
   - 'emily/openapi-gen'
+  - 'ledger-v2-deposit-reclaim'
   - 'docker/stacker/stacking'
   - 'web/deposit-address-verifier'
 

@@ -1,6 +1,6 @@
 # sBTC address constructor
 
-A static, client-side website for independently computing sBTC deposit addresses. It can read a Stacks recipient and the public key for a P2WPKH Bitcoin address from a wallet through Stacks Connect, or accept all inputs manually.
+A static, client-side website for independently computing sBTC deposit addresses. It can read a Stacks recipient and the public key for a P2WPKH Bitcoin address from a wallet through Stacks Connect, or accept all inputs manually. Users may select a v1 or v2 deposit while the registry contains a v1 aggregate key; once the registry switches to its v2 block-hash encoding, the site only constructs v2 deposits from the registry signer set and threshold.
 
 The site does not construct, sign, or broadcast transactions. Users should make deposits through the [official sBTC Bridge](https://sbtc.stacks.co/).
 

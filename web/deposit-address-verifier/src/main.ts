@@ -1,9 +1,10 @@
 import {
   computeDepositAddress,
-  fetchSignersPublicKey,
+  fetchRegistrySignerData,
   findWalletValues,
-  normalizeXOnlyPublicKey,
+  selectDepositVersion,
   scriptToAsm,
+  type DepositVersion,
   type NetworkName,
 } from "./deposit";
 import { connectWallet } from "./wallet";
@@ -18,6 +19,8 @@ function bindVerifier(): void {
   const reclaimKey = document.querySelector<HTMLInputElement>("#reclaim-key")!;
   const lockTime = document.querySelector<HTMLInputElement>("#lock-time")!;
   const maxFee = document.querySelector<HTMLInputElement>("#max-fee")!;
+  const depositVersion = document.querySelector<HTMLSelectElement>("#deposit-version")!;
+  const versionNote = document.querySelector<HTMLElement>("#version-note")!;
   const stacksApi = document.querySelector<HTMLInputElement>("#stacks-api")!;
   const signersKey = document.querySelector<HTMLInputElement>("#signers-key")!;
   const reclaimScript = document.querySelector<HTMLTextAreaElement>("#reclaim-script")!;
@@ -80,7 +83,15 @@ function bindVerifier(): void {
     const isMainnet = network.value === "mainnet";
     stacksApi.value = isMainnet ? "https://api.hiro.so" : "https://api.testnet.hiro.so";
     recipient.placeholder = isMainnet ? "SP… or SM…" : "ST… or SN…";
+    depositVersion.querySelector<HTMLOptionElement>('option[value="v1"]')!.disabled = false;
+    versionNote.textContent = "Choose either format until the registry requires version 2.";
   });
+
+  const updateVersionFields = (): void => {
+    signersKey.disabled = depositVersion.value === "v2";
+  };
+  depositVersion.addEventListener("change", updateVersionFields);
+  updateVersionFields();
 
   window.addEventListener("pagehide", () => {
     active = false;
@@ -120,9 +131,7 @@ function bindVerifier(): void {
     const submittedRevision = revision;
     const isCurrent = () => active && revision === submittedRevision;
     compute.disabled = true;
-    compute.firstElementChild!.textContent = signersKey.value.trim()
-      ? "Computing…"
-      : "Fetching signer key…";
+    compute.firstElementChild!.textContent = "Fetching signer data…";
 
     try {
       const selectedNetwork = network.value as NetworkName;
@@ -140,18 +149,42 @@ function bindVerifier(): void {
               lockTime: parseInteger(lockTime.value, "Lock time"),
             }),
       };
-      const aggregateKey = signersKey.value.trim()
-        ? signersKey.value
-        : await fetchSignersPublicKey(selectedNetwork, stacksApi.value);
+      const signerData = await fetchRegistrySignerData(selectedNetwork, stacksApi.value);
       if (!isCurrent()) return;
-      const result = computeDepositAddress({ ...inputs, signersPublicKey: aggregateKey });
+      const version = selectDepositVersion(
+        depositVersion.value as DepositVersion,
+        signerData.registryVersion,
+      );
+      if (signerData.registryVersion === "v2") {
+        depositVersion.value = "v2";
+        depositVersion.querySelector<HTMLOptionElement>('option[value="v1"]')!.disabled = true;
+        versionNote.textContent = "The registry has activated version 2, so version 1 is disabled.";
+        updateVersionFields();
+      }
+      let signingInputs;
+      if (version === "v1") {
+        const signersPublicKey = signersKey.value.trim() || signerData.aggregatePublicKey;
+        if (!signersPublicKey) {
+          throw new Error("The registry does not contain a version 1 aggregate key.");
+        }
+        signingInputs = { version, signersPublicKey };
+      } else {
+        signingInputs = {
+          version,
+          signerPublicKeys: signerData.signerPublicKeys,
+          signaturesRequired: signerData.signaturesRequired,
+        };
+      }
+      const result = computeDepositAddress({ ...inputs, ...signingInputs });
 
       document.querySelector<HTMLElement>("#empty-result")!.hidden = true;
       document.querySelector<HTMLElement>("#result")!.hidden = false;
       document.querySelector("#result-network")!.textContent = selectedNetwork;
+      document.querySelector("#result-version")!.textContent = result.version;
       document.querySelector("#deposit-address")!.textContent = result.address;
-      document.querySelector("#result-signers-key")!.textContent =
-        normalizeXOnlyPublicKey(aggregateKey);
+      document.querySelector("#result-signers-label")!.textContent =
+        result.version === "v1" ? "Signers’ aggregate public key" : "Signer key set";
+      document.querySelector("#result-signers-key")!.textContent = result.signingKeyDescription;
       document.querySelector("#deposit-script")!.textContent = result.depositScript;
       document.querySelector("#result-reclaim-script")!.textContent = result.reclaimScript;
       document.querySelector("#deposit-script-asm")!.textContent = scriptToAsm(

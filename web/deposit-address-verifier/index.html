@@ -134,8 +134,8 @@
                   ><span
                     class="tooltip"
                     tabindex="0"
-                    aria-label="The Stacks API queried for the current signer aggregate public key from the network’s sBTC registry contract."
-                    data-tooltip="The Stacks API queried for the current signer aggregate public key from the network’s sBTC registry contract."
+                    aria-label="The Stacks API queried for the current signer set, threshold, and version marker from the network’s sBTC registry contract."
+                    data-tooltip="The Stacks API queried for the current signer set, threshold, and version marker from the network’s sBTC registry contract."
                     >?</span
                   ></span
                 >
@@ -242,12 +242,31 @@
             </label>
             <label class="field">
               <span class="field-label"
-                ><span>Signers’ aggregate public key <small>optional override</small></span
+                ><span>Deposit format</span
                 ><span
                   class="tooltip"
                   tabindex="0"
-                  aria-label="The current x-only aggregate public key controlled by the sBTC signer set. Supplying it skips the Stacks API request."
-                  data-tooltip="The current x-only aggregate public key controlled by the sBTC signer set. Supplying it skips the Stacks API request."
+                  aria-label="Choose the legacy aggregate-key script or the version 2 signer-key-set script. Version 1 is disabled after the registry activates version 2."
+                  data-tooltip="Choose the legacy aggregate-key script or the version 2 signer-key-set script. Version 1 is disabled after the registry activates version 2."
+                  >?</span
+                ></span
+              >
+              <select id="deposit-version" name="depositVersion">
+                <option value="v1" selected>Version 1</option>
+                <option value="v2">Version 2</option>
+              </select>
+              <small id="version-note"
+                >Choose either format until the registry requires version 2.</small
+              >
+            </label>
+            <label class="field">
+              <span class="field-label"
+                ><span>Version 1 aggregate public key <small>optional override</small></span
+                ><span
+                  class="tooltip"
+                  tabindex="0"
+                  aria-label="Override the x-only aggregate public key for a version 1 address. The registry is still queried to enforce a version 2 transition."
+                  data-tooltip="Override the x-only aggregate public key for a version 1 address. The registry is still queried to enforce a version 2 transition."
                   >?</span
                 ></span
               >
@@ -282,7 +301,10 @@
           <div id="result" hidden>
             <div class="result-heading">
               <h2>The deposit address</h2>
-              <span class="network-chip" id="result-network"></span>
+              <div class="result-chips">
+                <span class="network-chip" id="result-network"></span>
+                <span class="network-chip" id="result-version"></span>
+              </div>
             </div>
             <div class="deposit-warning" role="alert">
               <span class="deposit-warning-icon" aria-hidden="true">!</span>
@@ -307,7 +329,8 @@
                 ><span class="details-indicator" aria-hidden="true"></span>
               </summary>
               <div class="detail-block">
-                <span>Signers’ aggregate public key</span><code id="result-signers-key"></code>
+                <span id="result-signers-label">Signers’ aggregate public key</span
+                ><code id="result-signers-key"></code>
               </div>
               <div class="detail-block">
                 <span>Deposit script ASM</span><code id="deposit-script-asm"></code>

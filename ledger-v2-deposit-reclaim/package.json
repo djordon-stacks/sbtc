@@ -1,0 +1,30 @@
+{
+  "name": "ledger-v2-deposit-reclaim",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Create and reclaim an unsweepable sBTC v2 deposit with a Ledger on regtest",
+  "type": "module",
+  "main": "index.ts",
+  "scripts": {
+    "deposit": "tsx index.ts --deposit",
+    "reclaim": "tsx index.ts --reclaim",
+    "check": "tsc --noEmit",
+    "test": "tsx --test index.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "25.6.0",
+    "tsx": "4.21.0",
+    "typescript": "6.0.3"
+  },
+  "dependencies": {
+    "@bitcoinerlab/secp256k1": "1.2.0",
+    "@ledgerhq/hw-transport-node-hid": "6.30.0",
+    "@ledgerhq/ledger-bitcoin": "0.3.0",
+    "@stacks/transactions": "7.4.0",
+    "bip32": "4.0.0",
+    "bitcoinjs-lib": "6.1.7"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

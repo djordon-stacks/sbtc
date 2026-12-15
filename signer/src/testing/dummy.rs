@@ -597,6 +597,7 @@ impl fake::Dummy<&[PublicKey]> for SignerBtcState {
                 },
                 key_set: SignerUtxoKeySet::V1(aggregate_key_x_only),
             },
+            settlement: None,
         }
     }
 }
@@ -825,6 +826,42 @@ impl fake::Dummy<fake::Faker> for BitcoinPreSignRequest {
             request_package: fake::vec![TxRequestIds; 0..20],
             fee_rate: config.fake_with_rng(rng),
             last_fees: Some(config.fake_with_rng::<Fees, _>(rng).into()),
+            announcements: (0..(0..4).fake_with_rng::<usize, _>(rng))
+                .map(|_| {
+                    config
+                        .fake_with_rng::<crate::message::CustodyKeyAnnouncement, _>(rng)
+                        .0
+                })
+                .collect(),
+        }
+    }
+}
+
+impl fake::Dummy<fake::Faker> for crate::message::CustodyKeyAnnouncement {
+    fn dummy_with_rng<R: rand::RngCore + ?Sized>(_: &fake::Faker, rng: &mut R) -> Self {
+        let network_key = secp256k1::SecretKey::new(rng);
+        let outpoint = OutPoint {
+            txid: txid(&Faker, rng),
+            vout: Faker.fake_with_rng(rng),
+        };
+        let seed = sbtc::custody::CustodySeed::from(Faker.fake_with_rng::<[u8; 32], _>(rng));
+        let height = Faker.fake_with_rng(rng);
+        let announcement =
+            sbtc::custody::CustodyKeyAnnouncement::from_seed(&network_key, &seed, outpoint, height)
+                .expect("BUG: package key derivation failed");
+        crate::message::CustodyKeyAnnouncement(announcement)
+    }
+}
+
+impl fake::Dummy<fake::Faker> for crate::message::CustodySignatureResponse {
+    fn dummy_with_rng<R: rand::RngCore + ?Sized>(_: &fake::Faker, rng: &mut R) -> Self {
+        let keypair = secp256k1::Keypair::new_global(rng);
+        let digest: [u8; 32] = Faker.fake_with_rng(rng);
+        let message = secp256k1::Message::from_digest(digest);
+        crate::message::CustodySignatureResponse {
+            sighash: bitcoin::TapSighash::from_byte_array(digest).into(),
+            public_key: keypair.public_key().into(),
+            signature: secp256k1::SECP256K1.sign_schnorr(&message, &keypair),
         }
     }
 }

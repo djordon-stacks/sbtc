@@ -594,6 +594,7 @@ mod tests {
     use tokio::time::error::Elapsed;
 
     use crate::GOSSIPSUB_READ_BUFFER_SLACK;
+    use crate::bitcoin::op_return::OpReturnVersion;
     use crate::bitcoin::packaging::MAX_PRESIGN_REQUEST_SIZE;
     use crate::bitcoin::packaging::compute_optimal_packages;
     use crate::bitcoin::utxo::InputSigners;
@@ -1173,6 +1174,7 @@ mod tests {
             max_votes_against,
             max_needs_signature,
             InputSigners::unconstrained(),
+            OpReturnVersion::V2.withdrawal_id_capacity(),
         );
         let request_package: Vec<TxRequestIds> = bags
             .map(|bag| TxRequestIds::from(&crate::bitcoin::utxo::Requests::new(bag)))
@@ -1182,6 +1184,7 @@ mod tests {
             request_package: request_package.clone(),
             fee_rate: 0.0,
             last_fees: None,
+            announcements: Vec::new(),
         };
         let packager_presign_size =
             proto::BitcoinPreSignRequest::from(packager_presign).encoded_len();
@@ -1198,6 +1201,7 @@ mod tests {
                 total: u64::MAX,
                 rate: 25.1234567,
             }),
+            announcements: Vec::new(),
         };
 
         let signed = SignerMessage {

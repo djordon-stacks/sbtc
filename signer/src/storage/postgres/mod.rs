@@ -1,5 +1,6 @@
 //! Postgres storage implementation.
 
+mod custody;
 mod read;
 mod store;
 mod write;

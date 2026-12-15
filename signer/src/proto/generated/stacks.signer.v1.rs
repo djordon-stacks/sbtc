@@ -88,7 +88,7 @@ pub struct StacksTransactionSignRequest {
     /// The contract transaction to sign.
     #[prost(
         oneof = "stacks_transaction_sign_request::ContractTx",
-        tags = "5, 6, 7, 8, 9, 10"
+        tags = "5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15"
     )]
     pub contract_tx: ::core::option::Option<stacks_transaction_sign_request::ContractTx>,
 }
@@ -115,7 +115,105 @@ pub mod stacks_transaction_sign_request {
         /// An STX transfer from a previous signer principal
         #[prost(message, tag = "10")]
         StxTransfer(super::StxTransfer),
+        /// A settlement contract deployment
+        #[prost(message, tag = "11")]
+        SettlementContract(super::SettlementContractDeploy),
+        /// The `initialize` contract call of sbtc-settlement
+        #[prost(message, tag = "12")]
+        InitializeSettlement(super::InitializeSettlement),
+        /// The `update-protocol-contract-wrapper` contract call
+        #[prost(message, tag = "13")]
+        UpdateProtocolContract(super::UpdateProtocolContract),
+        /// The `settle` contract call of sbtc-settlement
+        #[prost(message, tag = "14")]
+        Settle(super::SettleSweep),
+        /// The `reject` contract call of sbtc-settlement
+        #[prost(message, tag = "15")]
+        RejectExpiredWithdrawal(super::RejectExpiredWithdrawal),
     }
+}
+/// The `settle` contract call of sbtc-settlement for a confirmed sweep.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SettleSweep {
+    /// The 80-byte header of the block that confirmed the sweep.
+    #[prost(bytes = "vec", tag = "1")]
+    pub header: ::prost::alloc::vec::Vec<u8>,
+    /// The sweep's position in the block.
+    #[prost(uint32, tag = "2")]
+    pub tx_index: u32,
+    /// The number of transactions in the block.
+    #[prost(uint32, tag = "3")]
+    pub tx_count: u32,
+    /// The merkle branch from the sweep's txid to the header's merkle root,
+    /// leaf to root.
+    #[prost(message, repeated, tag = "4")]
+    pub hashes: ::prost::alloc::vec::Vec<super::super::super::crypto::Uint256>,
+    /// The height of the block.
+    #[prost(uint64, tag = "5")]
+    pub height: u64,
+    /// The sweep, serialized without witness data.
+    #[prost(bytes = "vec", tag = "6")]
+    pub tx: ::prost::alloc::vec::Vec<u8>,
+    /// The Clarity consensus serialization of the sweep's settlement data.
+    #[prost(bytes = "vec", tag = "7")]
+    pub settlement: ::prost::alloc::vec::Vec<u8>,
+    /// The address that deployed sbtc-settlement.
+    #[prost(message, optional, tag = "8")]
+    pub deployer: ::core::option::Option<super::super::StacksAddress>,
+}
+/// The `reject` contract call of sbtc-settlement for an expired withdrawal
+/// request.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RejectExpiredWithdrawal {
+    /// The withdrawal request's ID.
+    #[prost(uint64, tag = "1")]
+    pub request_id: u64,
+    /// The address that deployed sbtc-settlement.
+    #[prost(message, optional, tag = "2")]
+    pub deployer: ::core::option::Option<super::super::StacksAddress>,
+}
+/// A deployment of a settlement contract from the signers' wallet.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SettlementContractDeploy {
+    /// The contract to deploy.
+    #[prost(enumeration = "SmartContract", tag = "1")]
+    pub contract: i32,
+    /// The address that deployed the original sBTC contracts.
+    #[prost(message, optional, tag = "2")]
+    pub sbtc_deployer: ::core::option::Option<super::super::StacksAddress>,
+    /// The address deploying the contract.
+    #[prost(message, optional, tag = "3")]
+    pub deployer: ::core::option::Option<super::super::StacksAddress>,
+}
+/// The `initialize` contract call of sbtc-settlement.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct InitializeSettlement {
+    /// The signers' UTXO that the first hidden-key sweep spends.
+    #[prost(message, optional, tag = "1")]
+    pub outpoint: ::core::option::Option<super::super::super::bitcoin::OutPoint>,
+    /// The height of the bitcoin block that confirmed it.
+    #[prost(uint64, tag = "2")]
+    pub height: u64,
+    /// The address that deployed sbtc-settlement.
+    #[prost(message, optional, tag = "3")]
+    pub deployer: ::core::option::Option<super::super::StacksAddress>,
+    /// The amount of the signers' UTXO, in sats.
+    #[prost(uint64, tag = "4")]
+    pub amount: u64,
+}
+/// The `update-protocol-contract-wrapper` contract call of
+/// sbtc-bootstrap-signers that moves a role to a settlement contract.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UpdateProtocolContract {
+    /// The role: 0 for governance, 1 for deposit and 2 for withdrawal.
+    #[prost(uint32, tag = "1")]
+    pub role: u32,
+    /// The contract that takes the role.
+    #[prost(message, optional, tag = "2")]
+    pub contract: ::core::option::Option<super::super::StacksPrincipal>,
+    /// The address that deployed the original sBTC contracts.
+    #[prost(message, optional, tag = "3")]
+    pub deployer: ::core::option::Option<super::super::StacksAddress>,
 }
 /// An STX transfer from a previous signer principal to the current one.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -264,6 +362,14 @@ pub enum SmartContract {
     /// The sbtc-bootstrap-signers contract. Can be deployed after the
     /// sbtc-token contract.
     SbtcBootstrap = 5,
+    /// The sbtc-bitcoin contract, for parsing and verifying Bitcoin data.
+    SbtcBitcoin = 6,
+    /// The sbtc-settlement-deposit contract.
+    SbtcSettlementDeposit = 7,
+    /// The sbtc-settlement-withdrawal contract.
+    SbtcSettlementWithdrawal = 8,
+    /// The sbtc-settlement contract.
+    SbtcSettlement = 9,
 }
 impl SmartContract {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -278,6 +384,10 @@ impl SmartContract {
             Self::SbtcDeposit => "SMART_CONTRACT_SBTC_DEPOSIT",
             Self::SbtcWithdrawal => "SMART_CONTRACT_SBTC_WITHDRAWAL",
             Self::SbtcBootstrap => "SMART_CONTRACT_SBTC_BOOTSTRAP",
+            Self::SbtcBitcoin => "SMART_CONTRACT_SBTC_BITCOIN",
+            Self::SbtcSettlementDeposit => "SMART_CONTRACT_SBTC_SETTLEMENT_DEPOSIT",
+            Self::SbtcSettlementWithdrawal => "SMART_CONTRACT_SBTC_SETTLEMENT_WITHDRAWAL",
+            Self::SbtcSettlement => "SMART_CONTRACT_SBTC_SETTLEMENT",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -289,6 +399,12 @@ impl SmartContract {
             "SMART_CONTRACT_SBTC_DEPOSIT" => Some(Self::SbtcDeposit),
             "SMART_CONTRACT_SBTC_WITHDRAWAL" => Some(Self::SbtcWithdrawal),
             "SMART_CONTRACT_SBTC_BOOTSTRAP" => Some(Self::SbtcBootstrap),
+            "SMART_CONTRACT_SBTC_BITCOIN" => Some(Self::SbtcBitcoin),
+            "SMART_CONTRACT_SBTC_SETTLEMENT_DEPOSIT" => Some(Self::SbtcSettlementDeposit),
+            "SMART_CONTRACT_SBTC_SETTLEMENT_WITHDRAWAL" => {
+                Some(Self::SbtcSettlementWithdrawal)
+            }
+            "SMART_CONTRACT_SBTC_SETTLEMENT" => Some(Self::SbtcSettlement),
             _ => None,
         }
     }
@@ -304,7 +420,7 @@ pub struct SignerMessage {
     /// The message payload
     #[prost(
         oneof = "signer_message::Payload",
-        tags = "2, 3, 4, 5, 8, 10, 11, 12, 13, 14"
+        tags = "2, 3, 4, 5, 8, 10, 11, 12, 13, 14, 15, 16"
     )]
     pub payload: ::core::option::Option<signer_message::Payload>,
 }
@@ -343,6 +459,13 @@ pub mod signer_message {
         /// A signer's readiness to rotate to a key set.
         #[prost(message, tag = "14")]
         RotationReadiness(super::RotationReadiness),
+        /// A signer's custody keys for the signers' UTXO that replaces the one
+        /// at the announced outpoint.
+        #[prost(message, tag = "15")]
+        CustodyKeyAnnouncement(super::CustodyKeyAnnouncement),
+        /// A signer's BIP340 signature by one of its custody keys.
+        #[prost(message, tag = "16")]
+        CustodySignatureResponse(super::CustodySignatureResponse),
     }
 }
 /// A wsts message.
@@ -445,6 +568,10 @@ pub struct BitcoinPreSignRequest {
     /// used this UTXO as an input.
     #[prost(message, optional, tag = "3")]
     pub last_fees: ::core::option::Option<Fees>,
+    /// The signed custody key announcements that lock the next signers'
+    /// UTXO of a hidden-key sweep. Empty for other sweeps.
+    #[prost(message, repeated, tag = "4")]
+    pub announcements: ::prost::alloc::vec::Vec<CustodyKeyAnnouncement>,
 }
 /// Represents an acknowledgment of a BitcoinPreSignRequest.
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
@@ -498,4 +625,49 @@ pub struct TxRequestIds {
     /// transaction.
     #[prost(message, repeated, tag = "2")]
     pub withdrawals: ::prost::alloc::vec::Vec<QualifiedRequestId>,
+}
+/// A signer's announcement of its custody keys for a sweep package that
+/// spends the signers' UTXO at `outpoint` and is built at chain tip
+/// `height`. Its extended public key for the package gives its key for
+/// every position in the package. The announcing signer signs it, so the
+/// coordinator can forward it in a BitcoinPreSignRequest.
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct CustodyKeyAnnouncement {
+    /// The signers' UTXO that the package spends.
+    #[prost(message, optional, tag = "1")]
+    pub outpoint: ::core::option::Option<super::super::super::bitcoin::OutPoint>,
+    /// The Bitcoin chain tip height that the package is built at.
+    #[prost(uint64, tag = "2")]
+    pub height: u64,
+    /// The announcing signer's network public key.
+    #[prost(message, optional, tag = "3")]
+    pub signer: ::core::option::Option<super::super::super::crypto::PublicKey>,
+    /// The public key of the signer's extended key for the package.
+    #[prost(message, optional, tag = "4")]
+    pub package_key: ::core::option::Option<super::super::super::crypto::PublicKey>,
+    /// The chain code of the signer's extended key for the package.
+    #[prost(message, optional, tag = "5")]
+    pub chain_code: ::core::option::Option<super::super::super::crypto::Uint256>,
+    /// A signature by the package key proving possession.
+    #[prost(message, optional, tag = "6")]
+    pub proof_of_possession: ::core::option::Option<
+        super::super::super::crypto::EcdsaSignature,
+    >,
+    /// A signature by the signer's network key over the other fields.
+    #[prost(message, optional, tag = "7")]
+    pub signature: ::core::option::Option<super::super::super::crypto::EcdsaSignature>,
+}
+/// A signer's BIP340 signature over a hidden-key signers' input, made with
+/// one of its custody keys.
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct CustodySignatureResponse {
+    /// The sighash that was signed.
+    #[prost(message, optional, tag = "1")]
+    pub sighash: ::core::option::Option<super::super::super::crypto::Uint256>,
+    /// The custody key that signed.
+    #[prost(message, optional, tag = "2")]
+    pub public_key: ::core::option::Option<super::super::super::crypto::PublicKey>,
+    /// The BIP340 signature over the sighash.
+    #[prost(message, optional, tag = "3")]
+    pub signature: ::core::option::Option<SchnorrSignature>,
 }

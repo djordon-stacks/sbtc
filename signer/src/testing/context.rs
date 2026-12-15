@@ -359,8 +359,28 @@ impl BitcoinInteract for WrappedMockBitcoinInteract {
         self.inner.lock().await.get_block_header(block_hash).await
     }
 
-    async fn get_tx(&self, txid: &Txid) -> Result<Option<GetTxResponse>, Error> {
-        self.inner.lock().await.get_tx(txid).await
+    async fn get_tx(
+        &self,
+        txid: &Txid,
+        block_hash: &bitcoin::BlockHash,
+    ) -> Result<Option<bitcoin::Transaction>, Error> {
+        self.inner.lock().await.get_tx(txid, block_hash).await
+    }
+
+    async fn get_tx_with_index(&self, txid: &Txid) -> Result<Option<GetTxResponse>, Error> {
+        self.inner.lock().await.get_tx_with_index(txid).await
+    }
+
+    async fn get_tx_out_proof(
+        &self,
+        txid: &Txid,
+        block_hash: &bitcoin::BlockHash,
+    ) -> Result<Option<bitcoin::MerkleBlock>, Error> {
+        self.inner
+            .lock()
+            .await
+            .get_tx_out_proof(txid, block_hash)
+            .await
     }
 
     async fn get_utxo_info(&self, outpoint: &OutPoint) -> Result<Option<OutPointSummary>, Error> {
@@ -556,6 +576,40 @@ impl StacksInteract for WrappedMockStacksInteract {
 
     async fn get_sbtc_total_supply(&self, sender: &StacksAddress) -> Result<Amount, Error> {
         self.inner.lock().await.get_sbtc_total_supply(sender).await
+    }
+
+    async fn get_settlement_signers_utxo(
+        &self,
+        deployer: &StacksAddress,
+    ) -> Result<Option<crate::stacks::settlement::SettlementUtxo>, Error> {
+        self.inner
+            .lock()
+            .await
+            .get_settlement_signers_utxo(deployer)
+            .await
+    }
+
+    async fn get_settlement_expiry_height(
+        &self,
+        deployer: &StacksAddress,
+    ) -> Result<Option<crate::storage::model::BitcoinBlockHeight>, Error> {
+        self.inner
+            .lock()
+            .await
+            .get_settlement_expiry_height(deployer)
+            .await
+    }
+
+    async fn get_active_protocol(
+        &self,
+        deployer: &StacksAddress,
+        role: sbtc::settlement::ProtocolRole,
+    ) -> Result<Option<clarity::vm::types::PrincipalData>, Error> {
+        self.inner
+            .lock()
+            .await
+            .get_active_protocol(deployer, role)
+            .await
     }
 }
 

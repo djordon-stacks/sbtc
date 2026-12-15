@@ -530,10 +530,49 @@ pub trait DbRead {
 
     /// Returns the list of stored peers.
     fn get_p2p_peers(&self) -> impl Future<Output = Result<Vec<model::P2PPeer>, Error>> + Send;
+
+    /// Return this signer's custody key with the given public key.
+    fn get_custody_key(
+        &self,
+        public_key: &PublicKey,
+    ) -> impl Future<Output = Result<Option<model::CustodyKey>, Error>> + Send;
+
+    /// Return the witness script of a v3 key set.
+    fn get_custody_key_set(
+        &self,
+        key_set_id: &model::KeySetId,
+    ) -> impl Future<Output = Result<Option<sbtc::custody::CustodyKeySet>, Error>> + Send;
+
+    /// Return the settlement data of every validated sweep that spends
+    /// the signers' UTXO at `prevout`.
+    fn get_sweep_settlements_spending(
+        &self,
+        prevout: &bitcoin::OutPoint,
+    ) -> impl Future<Output = Result<Vec<model::SweepSettlement>, Error>> + Send;
 }
 
 /// Represents the ability to write data to the signer storage.
 pub trait DbWrite {
+    /// Persist a v3 key set: its row in the signer key sets, so its UTXO
+    /// is recognized, and its witness script.
+    fn write_custody_key_set(
+        &self,
+        key_set: &sbtc::custody::CustodyKeySet,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+
+    /// Persist one of this signer's custody keys, leaving an existing row
+    /// for the same public key in place.
+    fn write_custody_key(
+        &self,
+        key: &model::CustodyKey,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+
+    /// Persist the settlement data of a validated sweep.
+    fn write_sweep_settlement(
+        &self,
+        settlement: &model::SweepSettlement,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+
     /// Persist a signer key set, leaving an existing identical identifier in place.
     fn write_signer_key_set(
         &self,

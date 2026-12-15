@@ -57,15 +57,16 @@ describe("Validating recipient address", () => {
         errors.withdrawal.ERR_INVALID_ADDR_HASHBYTES
       );
     }
-    // Test a bunch of lengths other than 20
-    for (let i = 0; i < 34; i++) {
+    // Test a bunch of lengths other than 20. Buffers longer than 32 bytes
+    // are not `(buff 32)` arguments, so the call does not type-check.
+    for (let i = 0; i <= 32; i++) {
       if (i === 20) continue;
       for (let v = 0; v <= 4; v++) {
         expectInvalidAddr(i, v);
       }
     }
     // Test a bunch of lengths other than 32
-    for (let i = 0; i < 50; i++) {
+    for (let i = 0; i < 32; i++) {
       if (i === 32) continue;
       for (let v = 5; v <= 6; v++) {
         expectInvalidAddr(i, v);
@@ -89,7 +90,8 @@ describe("initiating a withdrawal request", () => {
       }),
       deployer
     );
-    const heightAtInit = simnet.blockHeight;
+    // The request records the burn height its block sees
+    const burnHeightAtInit = simnet.burnBlockHeight;
     const receipt = txOk(
       withdrawal.initiateWithdrawalRequest({
         amount: defaultAmount,
@@ -112,7 +114,7 @@ describe("initiating a withdrawal request", () => {
       recipient: alicePoxAddr,
       amount: defaultAmount,
       maxFee: defaultMaxFee,
-      blockHeight: BigInt(heightAtInit - 1),
+      blockHeight: BigInt(burnHeightAtInit),
       status: null,
     });
 
@@ -137,7 +139,7 @@ describe("initiating a withdrawal request", () => {
       recipient: alicePoxAddr,
       amount: defaultAmount,
       maxFee: defaultMaxFee,
-      blockHeight: BigInt(simnet.blockHeight - 2),
+      blockHeight: BigInt(burnHeightAtInit),
       topic: "withdrawal-create",
       requestId: 1n,
     });
@@ -541,7 +543,8 @@ describe("Accepting a withdrawal request", () => {
       }),
       deployer
     );
-    const heightAtInit = simnet.blockHeight;
+    // The request records the burn height its block sees
+    const burnHeightAtInit = simnet.burnBlockHeight;
     txOk(
       withdrawal.initiateWithdrawalRequest({
         amount: defaultAmount,
@@ -576,7 +579,7 @@ describe("Accepting a withdrawal request", () => {
       recipient: alicePoxAddr,
       amount: defaultAmount,
       maxFee: defaultMaxFee,
-      blockHeight: BigInt(heightAtInit - 1),
+      blockHeight: BigInt(burnHeightAtInit),
       status: true,
     });
   });
@@ -606,7 +609,8 @@ describe("Accepting a withdrawal request", () => {
       defaultAmount + defaultMaxFee
     );
     expect(rovOk(token.getBalanceLocked(alice))).toEqual(0n);
-    const heightAtInit = simnet.blockHeight;
+    // The request records the burn height its block sees
+    const burnHeightAtInit = simnet.burnBlockHeight;
     txOk(
       withdrawal.initiateWithdrawalRequest({
         amount: defaultAmount,
@@ -650,7 +654,7 @@ describe("Accepting a withdrawal request", () => {
       recipient: alicePoxAddr,
       amount: defaultAmount,
       maxFee: defaultMaxFee,
-      blockHeight: BigInt(heightAtInit - 1),
+      blockHeight: BigInt(burnHeightAtInit),
       status: false,
     });
 

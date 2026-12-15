@@ -13,6 +13,7 @@ use libp2p::PeerId;
 
 use crate::keys::PublicKey;
 use crate::stacks::api::SignerSetInfo;
+use crate::stacks::settlement::SettlementState;
 use crate::storage::model::BitcoinBlockHash;
 use crate::storage::model::BitcoinBlockHeight;
 use crate::storage::model::BitcoinBlockRef;
@@ -42,6 +43,12 @@ pub struct SignerState {
     configured_key_set_id: Option<sbtc::KeySetId>,
     // Each peer's latest readiness announcement, for any key set.
     rotation_readiness: RwLock<HashMap<PublicKey, ReadinessAnnouncement>>,
+    // Each signer's latest verified custody key announcement. Only
+    // members of the signer set have an entry.
+    custody_announcements: RwLock<HashMap<PublicKey, sbtc::custody::CustodyKeyAnnouncement>>,
+    // The state of sbtc-settlement, once it is initialized. Sweeps are
+    // hidden-key sweeps settled through it from then on.
+    settlement_state: RwLock<Option<SettlementState>>,
 }
 
 /// A peer's latest readiness announcement.
@@ -54,6 +61,70 @@ struct ReadinessAnnouncement {
 }
 
 impl SignerState {
+    /// Record a verified custody key announcement from a member of
+    /// `signer_set`, replacing that signer's earlier announcement.
+    ///
+    /// We keep one announcement per signer, so a signer can only replace
+    /// its own, whatever outpoint and height it is bound to, and we drop the
+    /// announcements of signers outside `signer_set`. That bounds the
+    /// state by the size of the signer set.
+    pub fn record_custody_announcement(
+        &self,
+        announcement: sbtc::custody::CustodyKeyAnnouncement,
+        signer_set: &BTreeSet<PublicKey>,
+    ) {
+        let signer = PublicKey::from(announcement.signer);
+        let mut announcements = self
+            .custody_announcements
+            .write()
+            .expect("BUG: Failed to acquire write lock");
+        announcements.retain(|key, _| signer_set.contains(key));
+        if signer_set.contains(&signer) {
+            announcements.insert(signer, announcement);
+        }
+    }
+
+    /// Return the recorded announcements for a package that spends
+    /// `outpoint` at chain tip `height`.
+    pub fn custody_announcements(
+        &self,
+        outpoint: &bitcoin::OutPoint,
+        height: u64,
+    ) -> Vec<sbtc::custody::CustodyKeyAnnouncement> {
+        self.custody_announcements
+            .read()
+            .expect("BUG: Failed to acquire read lock")
+            .values()
+            .filter(|announcement| {
+                &announcement.outpoint == outpoint && announcement.height == height
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Return whether `sbtc-settlement` is initialized, which makes
+    /// sweeps hidden-key sweeps.
+    pub fn settlement_active(&self) -> bool {
+        self.settlement_state().is_some()
+    }
+
+    /// Return the state of `sbtc-settlement`, `None` until it is
+    /// initialized.
+    pub fn settlement_state(&self) -> Option<SettlementState> {
+        *self
+            .settlement_state
+            .read()
+            .expect("BUG: Failed to acquire read lock")
+    }
+
+    /// Set the state of `sbtc-settlement`.
+    pub fn set_settlement_state(&self, state: Option<SettlementState>) {
+        *self
+            .settlement_state
+            .write()
+            .expect("BUG: Failed to acquire write lock") = state;
+    }
+
     /// Get the set of signers that this signer is currently configured to
     /// communicate with in the p2p network.
     pub fn current_signer_set(&self) -> &SignerSet {
@@ -259,6 +330,8 @@ impl Default for SignerState {
             withdrawal_finality_height: RwLock::new(None),
             configured_key_set_id: None,
             rotation_readiness: RwLock::new(HashMap::new()),
+            custody_announcements: RwLock::new(HashMap::new()),
+            settlement_state: RwLock::new(None),
         }
     }
 }

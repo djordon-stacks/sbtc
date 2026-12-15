@@ -231,6 +231,7 @@ mod serial {
                 // The value here isn't important, but it matches what happens
                 // in Nakamoto testnet.
                 magic_bytes: *b"T3",
+                settlement: None,
             },
             accept_threshold: failure_threshold,
             num_signers: 2 * failure_threshold,

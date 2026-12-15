@@ -19,9 +19,11 @@ use sbtc::SignerKeySet;
 use crate::DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX;
 use crate::bitcoin::op_return::OpReturnVersion;
 use crate::config::error::SignerConfigError;
+use crate::config::serialization::custody_seed_deserializer;
 use crate::config::serialization::duration_milliseconds_deserializer;
 use crate::config::serialization::duration_seconds_deserializer;
 use crate::config::serialization::p2p_multiaddr_deserializer_vec;
+use crate::config::serialization::parse_optional_stacks_address;
 use crate::config::serialization::parse_stacks_address;
 use crate::config::serialization::private_key_deserializer;
 use crate::config::serialization::url_deserializer_single;
@@ -404,9 +406,91 @@ impl Validatable for EmilyClientConfig {
     }
 }
 
+/// Configuration for hidden-key custody.
+///
+/// See `contracts/SETTLEMENT.md`.
+#[derive(Deserialize, Clone, Debug)]
+pub struct HiddenKeyCustodyConfig {
+    /// The 32-byte secret seed, hex encoded, that this signer derives its
+    /// custody keys from. It must be generated independently of the
+    /// signer's private key and backed up separately.
+    #[serde(deserialize_with = "custody_seed_deserializer")]
+    pub custody_seed: sbtc::custody::CustodySeed,
+    /// The Bitcoin height from which the signers deploy the settlement
+    /// contracts and hand the protocol over to them.
+    pub activation_height: BitcoinBlockHeight,
+    /// The address that deploys the settlement contracts. Defaults to
+    /// `signer.deployer`. The signers can only deploy them when their
+    /// Stacks wallet has this address.
+    #[serde(default, deserialize_with = "parse_optional_stacks_address")]
+    pub settlement_deployer: Option<StacksAddress>,
+    /// Protocol changes to commit in each sweep. Every signer must have
+    /// the same ones configured or it refuses to sign.
+    #[serde(default)]
+    pub admin_actions: AdminActionsConfig,
+}
+
+/// Protocol changes, committed in sweeps, that the signers apply through
+/// the settlement contract.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AdminActionsConfig {
+    /// Registry roles to move, as (role byte, contract principal) pairs.
+    #[serde(default)]
+    pub set_roles: Vec<(u8, String)>,
+    /// A new token name.
+    #[serde(default)]
+    pub token_name: Option<String>,
+    /// A new token symbol.
+    #[serde(default)]
+    pub token_symbol: Option<String>,
+    /// A new token URI. An empty string removes the URI.
+    #[serde(default)]
+    pub token_uri: Option<String>,
+}
+
+impl AdminActionsConfig {
+    /// Convert into the admin actions of a sweep's settlement data.
+    pub fn to_admin_actions(&self) -> Result<sbtc::settlement::AdminActions, Error> {
+        use sbtc::settlement::ProtocolRole;
+        let set_roles = self
+            .set_roles
+            .iter()
+            .map(|(role, contract)| {
+                let role = match role {
+                    0 => ProtocolRole::Governance,
+                    1 => ProtocolRole::Deposit,
+                    2 => ProtocolRole::Withdrawal,
+                    _ => return Err(Error::InvalidConfiguration),
+                };
+                let contract = clarity::vm::types::PrincipalData::parse(contract)
+                    .map_err(|_| Error::InvalidConfiguration)?;
+                Ok((role, contract))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let token_uri = self
+            .token_uri
+            .as_ref()
+            .map(|uri| (!uri.is_empty()).then(|| uri.clone()));
+        let actions = sbtc::settlement::AdminActions {
+            set_roles,
+            token_name: self.token_name.clone(),
+            token_symbol: self.token_symbol.clone(),
+            token_uri,
+            rotate_keys: None,
+        };
+        actions
+            .validate()
+            .map_err(|_| Error::InvalidConfiguration)?;
+        Ok(actions)
+    }
+}
+
 /// Signer-specific configuration
 #[derive(Deserialize, Clone, Debug)]
 pub struct SignerConfig {
+    /// Hidden-key custody, disabled when absent.
+    #[serde(default)]
+    pub hidden_key_custody: Option<HiddenKeyCustodyConfig>,
     /// Activation height for v2 signer UTXOs.
     #[serde(default)]
     pub v2_signing_block_height: Option<BitcoinBlockHeight>,
@@ -517,6 +601,14 @@ impl Validatable for SignerConfig {
             return Err(ConfigError::Message(err.to_string()));
         }
 
+        if let Some(custody) = &self.hidden_key_custody
+            && custody.admin_actions.to_admin_actions().is_err()
+        {
+            return Err(ConfigError::Message(
+                "signer.hidden_key_custody.admin_actions are invalid or exceed the limits of the settlement contract".to_string(),
+            ));
+        }
+
         let v2_signing_block_height = self.v2_signing_block_height();
         let dkg_disable_block_height = self.dkg_disable_block_height();
         if dkg_disable_block_height < v2_signing_block_height {
@@ -613,6 +705,22 @@ impl SignerConfig {
     /// Return whether newly-created signer outputs should use v2.
     pub fn is_v2_signing_active(&self, block_height: BitcoinBlockHeight) -> bool {
         block_height >= self.v2_signing_block_height()
+    }
+
+    /// Return whether the signers should hand the protocol over to the
+    /// settlement contracts at this height.
+    pub fn is_hidden_key_custody_active(&self, block_height: BitcoinBlockHeight) -> bool {
+        self.hidden_key_custody
+            .as_ref()
+            .is_some_and(|config| block_height >= config.activation_height)
+    }
+
+    /// The address that deploys the settlement contracts.
+    pub fn settlement_deployer(&self) -> StacksAddress {
+        self.hidden_key_custody
+            .as_ref()
+            .and_then(|config| config.settlement_deployer.clone())
+            .unwrap_or_else(|| self.deployer.clone())
     }
 
     /// Return the pre-sign chain-tip height at which request fees are split

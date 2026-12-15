@@ -36,6 +36,11 @@ message SignerMessage {
     BitcoinSignatureResponse bitcoin_signature_response = 13;
     // A signer's readiness to rotate to a key set.
     RotationReadiness rotation_readiness = 14;
+    // A signer's custody keys for the signers' UTXO that replaces the one
+    // at the announced outpoint.
+    CustodyKeyAnnouncement custody_key_announcement = 15;
+    // A signer's BIP340 signature by one of its custody keys.
+    CustodySignatureResponse custody_signature_response = 16;
   }
 }
 
@@ -102,6 +107,9 @@ message BitcoinPreSignRequest {
   // The total fee amount and the fee rate for the last transaction that
   // used this UTXO as an input.
   Fees last_fees = 3;
+  // The signed custody key announcements that lock the next signers'
+  // UTXO of a hidden-key sweep. Empty for other sweeps.
+  repeated CustodyKeyAnnouncement announcements = 4;
 }
 
 // Represents an acknowledgment of a BitcoinPreSignRequest.
@@ -146,4 +154,37 @@ message TxRequestIds {
   // The withdrawal requests associated with the outputs in the current
   // transaction.
   repeated QualifiedRequestId withdrawals = 2;
+}
+
+// A signer's announcement of its custody keys for a sweep package that
+// spends the signers' UTXO at `outpoint` and is built at chain tip
+// `height`. Its extended public key for the package gives its key for
+// every position in the package. The announcing signer signs it, so the
+// coordinator can forward it in a BitcoinPreSignRequest.
+message CustodyKeyAnnouncement {
+  // The signers' UTXO that the package spends.
+  bitcoin.OutPoint outpoint = 1;
+  // The Bitcoin chain tip height that the package is built at.
+  uint64 height = 2;
+  // The announcing signer's network public key.
+  crypto.PublicKey signer = 3;
+  // The public key of the signer's extended key for the package.
+  crypto.PublicKey package_key = 4;
+  // The chain code of the signer's extended key for the package.
+  crypto.Uint256 chain_code = 5;
+  // A signature by the package key proving possession.
+  crypto.EcdsaSignature proof_of_possession = 6;
+  // A signature by the signer's network key over the other fields.
+  crypto.EcdsaSignature signature = 7;
+}
+
+// A signer's BIP340 signature over a hidden-key signers' input, made with
+// one of its custody keys.
+message CustodySignatureResponse {
+  // The sighash that was signed.
+  crypto.Uint256 sighash = 1;
+  // The custody key that signed.
+  crypto.PublicKey public_key = 2;
+  // The BIP340 signature over the sighash.
+  SchnorrSignature signature = 3;
 }

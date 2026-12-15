@@ -300,17 +300,28 @@ pub enum KeySetId {
     V1(PublicKeyXOnly),
     /// A v2 key set, identified by the hash of its threshold and keys.
     V2(sbtc::KeySetId),
+    /// A v3 hidden-key set, identified like a v2 set by the hash of its
+    /// threshold and keys.
+    V3([u8; 32]),
 }
 
 impl KeySetId {
     /// The first byte of a stored v2 identifier.
     pub const V2_TAG: u8 = 0xFF;
+    /// The first byte of a stored v3 identifier.
+    pub const V3_TAG: u8 = 0xFE;
+
+    /// Return the identifier of a v3 hidden-key set.
+    pub fn from_custody_key_set(key_set: &sbtc::custody::CustodyKeySet) -> Self {
+        Self::V3(key_set.key_set().id().to_bytes())
+    }
 
     /// Return the signing scheme of the identified key set.
     pub fn version(&self) -> KeySetVersion {
         match self {
             Self::V1(_) => KeySetVersion::V1,
             Self::V2(_) => KeySetVersion::V2,
+            Self::V3(_) => KeySetVersion::V3,
         }
     }
 
@@ -319,6 +330,7 @@ impl KeySetId {
         match self {
             Self::V1(public_key) => public_key.serialize().to_vec(),
             Self::V2(id) => std::iter::once(Self::V2_TAG).chain(id.to_bytes()).collect(),
+            Self::V3(id) => std::iter::once(Self::V3_TAG).chain(*id).collect(),
         }
     }
 
@@ -328,6 +340,10 @@ impl KeySetId {
             [Self::V2_TAG, id @ ..] if id.len() == 32 => {
                 let id: [u8; 32] = id.try_into().map_err(|_| Error::TypeConversion)?;
                 Ok(Self::V2(id.into()))
+            }
+            [Self::V3_TAG, id @ ..] if id.len() == 32 => {
+                let id: [u8; 32] = id.try_into().map_err(|_| Error::TypeConversion)?;
+                Ok(Self::V3(id))
             }
             _ => PublicKeyXOnly::from_slice(bytes).map(Self::V1),
         }
@@ -476,6 +492,9 @@ pub enum KeySetVersion {
     V1,
     /// Independent BIP340 `multi_a` signing.
     V2,
+    /// Independent BIP340 `multi_a` signing with custody keys that are
+    /// hidden until spent.
+    V3,
 }
 
 impl std::fmt::Display for KeySetVersion {
@@ -483,6 +502,7 @@ impl std::fmt::Display for KeySetVersion {
         match self {
             Self::V1 => f.write_str("v1"),
             Self::V2 => f.write_str("v2"),
+            Self::V3 => f.write_str("v3"),
         }
     }
 }
@@ -497,6 +517,10 @@ impl KeySetVersion {
         match self {
             Self::V1 => PublicKeyXOnly::from(signer_public_key),
             Self::V2 => sbtc::derive_signing_public_key((*signer_public_key).into()).into(),
+            // A v3 key set holds custody keys that do not derive from the
+            // identity key, and its members are not stored as keys. The
+            // identity key never matches one, which is what we want.
+            Self::V3 => PublicKeyXOnly::from(signer_public_key),
         }
     }
 }
@@ -508,6 +532,31 @@ impl From<sbtc::deposits::DepositScriptVersion> for KeySetVersion {
             sbtc::deposits::DepositScriptVersion::V2 => Self::V2,
         }
     }
+}
+
+/// One of this signer's custody keys.
+///
+/// The key is derived from the custody seed and its path, so this record
+/// is not needed to recover it. It lets the signer find its
+/// key in a script and remember whether it has signed with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustodyKey {
+    /// The package anchor, chain tip height and package position the key
+    /// was announced for.
+    pub path: sbtc::custody::CustodyKeyPath,
+    /// The key's public key.
+    pub public_key: PublicKey,
+}
+
+/// The settlement data of a sweep that this signer validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SweepSettlement {
+    /// The sweep's txid.
+    pub txid: BitcoinTxId,
+    /// The signers' UTXO that the sweep spends.
+    pub prevout: OutPoint,
+    /// The Clarity consensus serialization of the settlement data.
+    pub settlement: Vec<u8>,
 }
 
 /// A deposit request along with the key set locking it.

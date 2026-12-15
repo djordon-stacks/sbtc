@@ -270,22 +270,25 @@ async fn deposit_flow() {
 
             // Return the deposit tx
             let deposit_tx_ = deposit_tx.clone();
-            client.expect_get_tx().once().returning(move |txid| {
-                let res = if *txid == deposit_tx_.compute_txid() {
-                    Ok(Some(GetTxResponse {
-                        tx: deposit_tx_.clone(),
-                        block_hash: Some(deposit_block_hash),
-                        confirmations: None,
-                        block_time: None,
-                    }))
-                } else {
-                    // We may get queried for unrelated txids if Emily state
-                    // was not reset; returning an error will ignore those
-                    // deposit requests (as desired).
-                    Err(Error::BitcoinTxMissing(*txid, None))
-                };
-                Box::pin(async move { res })
-            });
+            client
+                .expect_get_tx_with_index()
+                .once()
+                .returning(move |txid| {
+                    let res = if *txid == deposit_tx_.compute_txid() {
+                        Ok(Some(GetTxResponse {
+                            tx: deposit_tx_.clone(),
+                            block_hash: Some(deposit_block_hash),
+                            confirmations: None,
+                            block_time: None,
+                        }))
+                    } else {
+                        // We may get queried for unrelated txids if Emily state
+                        // was not reset; returning an error will ignore those
+                        // deposit requests (as desired).
+                        Err(Error::BitcoinTxMissing(*txid, None))
+                    };
+                    Box::pin(async move { res })
+                });
 
             // Return the deposit tx
             client

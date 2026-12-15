@@ -50,6 +50,8 @@ use crate::message::BitcoinPreSignAck;
 use crate::message::BitcoinPreSignRequest;
 use crate::message::BitcoinSignatureRequest;
 use crate::message::BitcoinSignatureResponse;
+use crate::message::CustodyKeyAnnouncement;
+use crate::message::CustodySignatureResponse;
 use crate::message::Payload;
 use crate::message::RotationReadiness;
 use crate::message::SignerDepositDecision;
@@ -61,6 +63,7 @@ use crate::message::WstsMessage;
 use crate::message::WstsMessageId;
 use crate::proto;
 use crate::stacks::contracts::AcceptWithdrawalV1;
+use crate::stacks::contracts::AsContractCall as _;
 use crate::stacks::contracts::CompleteDepositV1;
 use crate::stacks::contracts::ContractCall;
 use crate::stacks::contracts::RejectWithdrawalV1;
@@ -68,6 +71,12 @@ use crate::stacks::contracts::RotateKeysV1;
 use crate::stacks::contracts::SmartContract;
 use crate::stacks::contracts::StacksTx;
 use crate::stacks::contracts::StxTransferV1;
+use crate::stacks::settlement::InitializeSettlement;
+use crate::stacks::settlement::RejectExpiredWithdrawal;
+use crate::stacks::settlement::SettleCall;
+use crate::stacks::settlement::SettlementContractDeploy;
+use crate::stacks::settlement::SettlementUtxo;
+use crate::stacks::settlement::UpdateProtocolContract;
 use crate::storage::model::BitcoinBlockHash;
 use crate::storage::model::BitcoinTxId;
 use crate::storage::model::QualifiedRequestId;
@@ -75,6 +84,8 @@ use crate::storage::model::RegistryKey;
 use crate::storage::model::StacksBlockHash;
 use crate::storage::model::StacksPrincipal;
 use crate::storage::model::StacksTxId;
+use sbtc::settlement::ProtocolRole;
+use sbtc::settlement::SettlementProof;
 
 use super::wsts_message;
 
@@ -533,6 +544,12 @@ impl From<SmartContract> for proto::SmartContract {
             SmartContract::SbtcDeposit => proto::SmartContract::SbtcDeposit,
             SmartContract::SbtcWithdrawal => proto::SmartContract::SbtcWithdrawal,
             SmartContract::SbtcBootstrapSigners => proto::SmartContract::SbtcBootstrap,
+            SmartContract::SbtcBitcoin => proto::SmartContract::SbtcBitcoin,
+            SmartContract::SbtcSettlementDeposit => proto::SmartContract::SbtcSettlementDeposit,
+            SmartContract::SbtcSettlementWithdrawal => {
+                proto::SmartContract::SbtcSettlementWithdrawal
+            }
+            SmartContract::SbtcSettlement => proto::SmartContract::SbtcSettlement,
         }
     }
 }
@@ -546,7 +563,148 @@ impl TryFrom<proto::SmartContract> for SmartContract {
             proto::SmartContract::SbtcDeposit => SmartContract::SbtcDeposit,
             proto::SmartContract::SbtcWithdrawal => SmartContract::SbtcWithdrawal,
             proto::SmartContract::SbtcBootstrap => SmartContract::SbtcBootstrapSigners,
+            proto::SmartContract::SbtcBitcoin => SmartContract::SbtcBitcoin,
+            proto::SmartContract::SbtcSettlementDeposit => SmartContract::SbtcSettlementDeposit,
+            proto::SmartContract::SbtcSettlementWithdrawal => {
+                SmartContract::SbtcSettlementWithdrawal
+            }
+            proto::SmartContract::SbtcSettlement => SmartContract::SbtcSettlement,
             proto::SmartContract::Unspecified => return Err(Error::TypeConversion),
+        })
+    }
+}
+
+impl From<SettlementContractDeploy> for proto::SettlementContractDeploy {
+    fn from(value: SettlementContractDeploy) -> Self {
+        proto::SettlementContractDeploy {
+            contract: proto::SmartContract::from(value.contract).into(),
+            sbtc_deployer: Some(value.sbtc_deployer.into()),
+            deployer: Some(value.deployer.into()),
+        }
+    }
+}
+
+impl TryFrom<proto::SettlementContractDeploy> for SettlementContractDeploy {
+    type Error = Error;
+    fn try_from(value: proto::SettlementContractDeploy) -> Result<Self, Self::Error> {
+        Ok(SettlementContractDeploy {
+            contract: proto::SmartContract::try_from(value.contract)
+                .map_err(|_| Error::TypeConversion)?
+                .try_into()?,
+            sbtc_deployer: value.sbtc_deployer.required()?.try_into()?,
+            deployer: value.deployer.required()?.try_into()?,
+        })
+    }
+}
+
+impl From<InitializeSettlement> for proto::InitializeSettlement {
+    fn from(value: InitializeSettlement) -> Self {
+        proto::InitializeSettlement {
+            outpoint: Some(value.utxo.outpoint.into()),
+            height: *value.utxo.height,
+            amount: value.utxo.amount,
+            deployer: Some(value.deployer.into()),
+        }
+    }
+}
+
+impl TryFrom<proto::InitializeSettlement> for InitializeSettlement {
+    type Error = Error;
+    fn try_from(value: proto::InitializeSettlement) -> Result<Self, Self::Error> {
+        Ok(InitializeSettlement {
+            utxo: SettlementUtxo {
+                outpoint: value.outpoint.required()?.try_into()?,
+                height: value.height.into(),
+                amount: value.amount,
+            },
+            deployer: value.deployer.required()?.try_into()?,
+        })
+    }
+}
+
+impl From<UpdateProtocolContract> for proto::UpdateProtocolContract {
+    fn from(value: UpdateProtocolContract) -> Self {
+        proto::UpdateProtocolContract {
+            role: value.role.to_byte().into(),
+            contract: Some(StacksPrincipal::from(value.contract).into()),
+            deployer: Some(value.deployer.into()),
+        }
+    }
+}
+
+impl TryFrom<proto::UpdateProtocolContract> for UpdateProtocolContract {
+    type Error = Error;
+    fn try_from(value: proto::UpdateProtocolContract) -> Result<Self, Self::Error> {
+        let role = match value.role {
+            0 => ProtocolRole::Governance,
+            1 => ProtocolRole::Deposit,
+            2 => ProtocolRole::Withdrawal,
+            _ => return Err(Error::TypeConversion),
+        };
+        let contract: StacksPrincipal = value.contract.required()?.try_into()?;
+        Ok(UpdateProtocolContract {
+            role,
+            contract: contract.into(),
+            deployer: value.deployer.required()?.try_into()?,
+        })
+    }
+}
+
+impl From<SettleCall> for proto::SettleSweep {
+    fn from(value: SettleCall) -> Self {
+        let proof = value.proof();
+        proto::SettleSweep {
+            header: proof.header.to_vec(),
+            tx_index: proof.tx_index,
+            tx_count: proof.tx_count,
+            hashes: proof
+                .hashes
+                .iter()
+                .copied()
+                .map(proto::Uint256::from)
+                .collect(),
+            height: *value.height(),
+            tx: value.tx().to_vec(),
+            settlement: value.settlement().to_vec(),
+            deployer: Some(value.deployer_address().clone().into()),
+        }
+    }
+}
+
+impl TryFrom<proto::SettleSweep> for SettleCall {
+    type Error = Error;
+    fn try_from(value: proto::SettleSweep) -> Result<Self, Self::Error> {
+        let proof = SettlementProof {
+            header: value.header.try_into().map_err(|_| Error::TypeConversion)?,
+            tx_index: value.tx_index,
+            tx_count: value.tx_count,
+            hashes: value.hashes.into_iter().map(<[u8; 32]>::from).collect(),
+        };
+        SettleCall::new(
+            proof,
+            value.height.into(),
+            value.tx,
+            value.settlement,
+            value.deployer.required()?.try_into()?,
+        )
+    }
+}
+
+impl From<RejectExpiredWithdrawal> for proto::RejectExpiredWithdrawal {
+    fn from(value: RejectExpiredWithdrawal) -> Self {
+        proto::RejectExpiredWithdrawal {
+            request_id: value.request_id,
+            deployer: Some(value.deployer.into()),
+        }
+    }
+}
+
+impl TryFrom<proto::RejectExpiredWithdrawal> for RejectExpiredWithdrawal {
+    type Error = Error;
+    fn try_from(value: proto::RejectExpiredWithdrawal) -> Result<Self, Self::Error> {
+        Ok(RejectExpiredWithdrawal {
+            request_id: value.request_id,
+            deployer: value.deployer.required()?.try_into()?,
         })
     }
 }
@@ -573,7 +731,28 @@ impl From<StacksTransactionSignRequest> for proto::StacksTransactionSignRequest 
                 ContractCall::RotateKeysV1(inner) => {
                     proto::stacks_transaction_sign_request::ContractTx::RotateKeys((*inner).into())
                 }
+                ContractCall::InitializeSettlement(inner) => {
+                    proto::stacks_transaction_sign_request::ContractTx::InitializeSettlement(
+                        (*inner).into(),
+                    )
+                }
+                ContractCall::UpdateProtocolContract(inner) => {
+                    proto::stacks_transaction_sign_request::ContractTx::UpdateProtocolContract(
+                        (*inner).into(),
+                    )
+                }
+                ContractCall::Settle(inner) => {
+                    proto::stacks_transaction_sign_request::ContractTx::Settle((*inner).into())
+                }
+                ContractCall::RejectExpiredWithdrawal(inner) => {
+                    proto::stacks_transaction_sign_request::ContractTx::RejectExpiredWithdrawal(
+                        (*inner).into(),
+                    )
+                }
             },
+            StacksTx::SettlementContract(inner) => {
+                proto::stacks_transaction_sign_request::ContractTx::SettlementContract(inner.into())
+            }
             StacksTx::SmartContract(inner) => {
                 proto::stacks_transaction_sign_request::ContractTx::SmartContract(
                     proto::SmartContract::from(inner).into(),
@@ -614,6 +793,21 @@ impl TryFrom<proto::StacksTransactionSignRequest> for StacksTransactionSignReque
                     .try_into()?,
             ),
             proto::ContractTx::StxTransfer(inner) => StacksTx::StxTransfer(inner.try_into()?),
+            proto::ContractTx::SettlementContract(inner) => {
+                StacksTx::SettlementContract(inner.try_into()?)
+            }
+            proto::ContractTx::InitializeSettlement(inner) => StacksTx::ContractCall(
+                ContractCall::InitializeSettlement(Box::new(inner.try_into()?)),
+            ),
+            proto::ContractTx::UpdateProtocolContract(inner) => StacksTx::ContractCall(
+                ContractCall::UpdateProtocolContract(Box::new(inner.try_into()?)),
+            ),
+            proto::ContractTx::Settle(inner) => {
+                StacksTx::ContractCall(ContractCall::Settle(Box::new(inner.try_into()?)))
+            }
+            proto::ContractTx::RejectExpiredWithdrawal(inner) => StacksTx::ContractCall(
+                ContractCall::RejectExpiredWithdrawal(Box::new(inner.try_into()?)),
+            ),
         };
         Ok(StacksTransactionSignRequest {
             nonce: value.nonce,
@@ -1273,6 +1467,11 @@ impl From<BitcoinPreSignRequest> for proto::BitcoinPreSignRequest {
             // We compute the last fees ourselves. In the next release,
             // there will be no need to require the sender include them.
             last_fees: value.last_fees,
+            announcements: value
+                .announcements
+                .into_iter()
+                .map(|announcement| CustodyKeyAnnouncement(announcement).into())
+                .collect(),
         }
     }
 }
@@ -1291,6 +1490,67 @@ impl TryFrom<proto::BitcoinPreSignRequest> for BitcoinPreSignRequest {
             // there will be no need to require the sender include them,
             // and we can then remove this field.
             last_fees: value.last_fees,
+            announcements: value
+                .announcements
+                .into_iter()
+                .map(|announcement| CustodyKeyAnnouncement::try_from(announcement).map(|a| a.0))
+                .collect::<Result<Vec<_>, _>>()?,
+        })
+    }
+}
+
+impl From<CustodyKeyAnnouncement> for proto::CustodyKeyAnnouncement {
+    fn from(value: CustodyKeyAnnouncement) -> Self {
+        let inner = value.0;
+        proto::CustodyKeyAnnouncement {
+            outpoint: Some(inner.outpoint.into()),
+            height: inner.height,
+            signer: Some(PublicKey::from(inner.signer).into()),
+            package_key: Some(PublicKey::from(inner.package_key).into()),
+            chain_code: Some(inner.chain_code.to_bytes().into()),
+            proof_of_possession: Some(inner.proof_of_possession.into()),
+            signature: Some(inner.signature.into()),
+        }
+    }
+}
+
+impl TryFrom<proto::CustodyKeyAnnouncement> for CustodyKeyAnnouncement {
+    type Error = Error;
+    fn try_from(value: proto::CustodyKeyAnnouncement) -> Result<Self, Self::Error> {
+        let signer: PublicKey = value.signer.required()?.try_into()?;
+        let package_key: PublicKey = value.package_key.required()?.try_into()?;
+        let chain_code: [u8; 32] = value.chain_code.required()?.into();
+        Ok(CustodyKeyAnnouncement(
+            sbtc::custody::CustodyKeyAnnouncement {
+                outpoint: value.outpoint.required()?.try_into()?,
+                height: value.height,
+                signer: signer.into(),
+                package_key: package_key.into(),
+                chain_code: chain_code.into(),
+                proof_of_possession: value.proof_of_possession.required()?.try_into()?,
+                signature: value.signature.required()?.try_into()?,
+            },
+        ))
+    }
+}
+
+impl From<CustodySignatureResponse> for proto::CustodySignatureResponse {
+    fn from(value: CustodySignatureResponse) -> Self {
+        proto::CustodySignatureResponse {
+            sighash: Some(proto::Uint256::from(value.sighash.to_byte_array())),
+            public_key: Some(value.public_key.into()),
+            signature: Some(value.signature.into()),
+        }
+    }
+}
+
+impl TryFrom<proto::CustodySignatureResponse> for CustodySignatureResponse {
+    type Error = Error;
+    fn try_from(value: proto::CustodySignatureResponse) -> Result<Self, Self::Error> {
+        Ok(CustodySignatureResponse {
+            sighash: bitcoin::TapSighash::from_byte_array(value.sighash.required()?.into()).into(),
+            public_key: value.public_key.required()?.try_into()?,
+            signature: value.signature.required()?.try_into()?,
         })
     }
 }
@@ -1445,6 +1705,12 @@ impl From<Payload> for proto::Payload {
             Payload::BitcoinSignatureResponse(inner) => {
                 proto::signer_message::Payload::BitcoinSignatureResponse(inner.into())
             }
+            Payload::CustodyKeyAnnouncement(inner) => {
+                proto::signer_message::Payload::CustodyKeyAnnouncement(inner.into())
+            }
+            Payload::CustodySignatureResponse(inner) => {
+                proto::signer_message::Payload::CustodySignatureResponse(inner.into())
+            }
             Payload::RotationReadiness(inner) => {
                 proto::signer_message::Payload::RotationReadiness(inner.into())
             }
@@ -1482,6 +1748,12 @@ impl TryFrom<proto::Payload> for Payload {
             }
             proto::signer_message::Payload::BitcoinSignatureResponse(inner) => {
                 Payload::BitcoinSignatureResponse(inner.try_into()?)
+            }
+            proto::signer_message::Payload::CustodyKeyAnnouncement(inner) => {
+                Payload::CustodyKeyAnnouncement(inner.try_into()?)
+            }
+            proto::signer_message::Payload::CustodySignatureResponse(inner) => {
+                Payload::CustodySignatureResponse(inner.try_into()?)
             }
             proto::signer_message::Payload::RotationReadiness(inner) => {
                 Payload::RotationReadiness(inner.try_into()?)
@@ -1785,6 +2057,8 @@ impl codec::ProtoSerializable for SignerMessage {
             Payload::BitcoinSignatureRequest(_) => "SBTC_BITCOIN_SIGNATURE_REQUEST",
             Payload::BitcoinSignatureResponse(_) => "SBTC_BITCOIN_SIGNATURE_RESPONSE",
             Payload::RotationReadiness(_) => "SBTC_ROTATION_READINESS",
+            Payload::CustodyKeyAnnouncement(_) => "SBTC_CUSTODY_KEY_ANNOUNCEMENT",
+            Payload::CustodySignatureResponse(_) => "SBTC_CUSTODY_SIGNATURE_RESPONSE",
         }
     }
 }
@@ -1882,6 +2156,44 @@ mod tests {
         assert_eq!(round_trip, request);
     }
 
+    #[test]
+    fn settlement_sign_requests_round_trip() {
+        let deployer = StacksAddress::burn_address(false);
+        let settlement = sbtc::settlement::SettlementData {
+            deposits: Vec::new(),
+            withdrawals: vec![7],
+            actions: Default::default(),
+        };
+        let proof = SettlementProof {
+            header: [1; 80],
+            tx_index: 3,
+            tx_count: 7,
+            hashes: vec![[2; 32], [3; 32], [4; 32]],
+        };
+        let settle = SettleCall::new(
+            proof,
+            900_u64.into(),
+            vec![5; 60],
+            settlement.serialize().unwrap(),
+            deployer.clone(),
+        )
+        .unwrap();
+        let reject = RejectExpiredWithdrawal { request_id: 9, deployer };
+        let calls = [
+            ContractCall::Settle(Box::new(settle)),
+            ContractCall::RejectExpiredWithdrawal(Box::new(reject)),
+        ];
+        for call in calls {
+            let request = StacksTransactionSignRequest {
+                contract_tx: call.into(),
+                ..Faker.fake_with_rng(&mut OsRng)
+            };
+            let proto = proto::StacksTransactionSignRequest::from(request.clone());
+            let round_trip = StacksTransactionSignRequest::try_from(proto).unwrap();
+            assert_eq!(round_trip, request);
+        }
+    }
+
     #[test_case(PhantomData::<([u8; 32], proto::Uint256)>; "Uint256")]
     #[test_case(PhantomData::<(PublicKey, proto::PublicKey)>; "PublicKey")]
     #[test_case(PhantomData::<(BitcoinTxId, proto::BitcoinTxid)>; "BitcoinTxId")]
@@ -1909,6 +2221,8 @@ mod tests {
     #[test_case(PhantomData::<(BitcoinPreSignRequest, proto::BitcoinPreSignRequest)>; "BitcoinPreSignRequest")]
     #[test_case(PhantomData::<(BitcoinPreSignAck, proto::BitcoinPreSignAck)>; "BitcoinPreSignAck")]
     #[test_case(PhantomData::<(RotationReadiness, proto::RotationReadiness)>; "RotationReadiness")]
+    #[test_case(PhantomData::<(CustodyKeyAnnouncement, proto::CustodyKeyAnnouncement)>; "CustodyKeyAnnouncement")]
+    #[test_case(PhantomData::<(CustodySignatureResponse, proto::CustodySignatureResponse)>; "CustodySignatureResponse")]
     #[test_case(PhantomData::<(BitcoinSignatureRequest, proto::BitcoinSignatureRequest)>; "BitcoinSignatureRequest")]
     #[test_case(PhantomData::<(BitcoinSignatureResponse, proto::BitcoinSignatureResponse)>; "BitcoinSignatureResponse")]
     fn convert_protobuf_type<T, U, E>(_: PhantomData<(T, U)>)

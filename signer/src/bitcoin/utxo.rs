@@ -33,12 +33,18 @@ use bitvec::array::BitArray;
 use bitvec::field::BitField as _;
 use prost::Message as _;
 use sbtc::SignerKeySet;
+use sbtc::custody::CustodyKeySet;
 use sbtc::deposits::DepositScriptInputsV2;
 use sbtc::idpack::BitmapSegmenter;
 use sbtc::idpack::Decodable as _;
 use sbtc::idpack::Encodable as _;
 use sbtc::idpack::Segmenter as _;
 use sbtc::idpack::Segments;
+use sbtc::settlement::AdminActions;
+use sbtc::settlement::MAX_SETTLEMENT_WITHDRAWALS;
+use sbtc::settlement::PackagePosition;
+use sbtc::settlement::SettledDeposit;
+use sbtc::settlement::SettlementData;
 use secp256k1::SECP256K1;
 use secp256k1::XOnlyPublicKey;
 use serde::Deserialize;
@@ -50,6 +56,7 @@ use crate::MAX_DEPOSITS_PER_BITCOIN_PACKAGE;
 use crate::MAX_MEMPOOL_PACKAGE_TX_COUNT;
 use crate::bitcoin::op_return::FeeAssessmentMethod;
 use crate::bitcoin::op_return::OpReturnVersion;
+use crate::bitcoin::op_return::SETTLEMENT_PREFIX_SIZE;
 use crate::bitcoin::packaging::Weighted;
 use crate::bitcoin::packaging::compute_optimal_packages;
 use crate::bitcoin::rpc::BitcoinTxInfo;
@@ -417,6 +424,66 @@ pub struct SignerBtcState {
     /// Two byte prefix for BTC transactions that are related to the Stacks
     /// blockchain.
     pub magic_bytes: [u8; 2],
+    /// What a v3 sweep's settlement data says beyond its deposits and
+    /// withdrawals. Required when `op_return_version` is v3.
+    pub settlement: Option<SettlementContext>,
+}
+
+impl SignerBtcState {
+    /// Move on to the next transaction in a package, which spends the
+    /// signers' UTXO that `tx` creates.
+    ///
+    /// The first transaction is the only one whose input UTXOs have all
+    /// been confirmed. Moreover, the fees that it sets aside are enough
+    /// to make up for the remaining transactions in the package, so we do
+    /// not need to bump their fees for the network to accept them. A
+    /// hidden-key package locks each transaction's new signers' UTXO with
+    /// the keys announced for its position.
+    pub fn advance(&mut self, tx: &UnsignedTransaction) {
+        self.utxo = tx.new_signer_utxo();
+        self.last_fees = None;
+        if let Some(settlement) = self.settlement.as_mut() {
+            settlement.position += 1;
+            if let Some(next) = settlement.positions.get(settlement.position) {
+                self.output_key_set = SignerUtxoKeySet::V3(next.clone());
+            }
+        }
+    }
+}
+
+/// The parts of a hidden-key sweep's settlement data and outputs that do
+/// not come from the requests it services.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettlementContext {
+    /// The protocol changes the sweep authorizes.
+    pub actions: AdminActions,
+    /// The Bitcoin chain tip height that the package is built at, which
+    /// is every transaction's lock time and part of every key's path.
+    pub height: u64,
+    /// The key set of the signers' UTXO that each package position
+    /// creates.
+    pub positions: Vec<CustodyKeySet>,
+    /// The position of the transaction built from this context.
+    pub position: usize,
+    /// The number of transactions in the package, which every
+    /// transaction's `OP_RETURN` carries. Set when the package is built.
+    pub count: usize,
+    /// The announcements whose keys lock the package's signers' UTXOs.
+    pub announcements: Vec<sbtc::custody::CustodyKeyAnnouncement>,
+}
+
+impl SettlementContext {
+    /// The position of the transaction built from this context in its
+    /// package.
+    pub fn package_position(&self) -> Result<PackagePosition, Error> {
+        Ok(PackagePosition::new(self.position, self.count)?)
+    }
+
+    /// The lock time of every transaction in the package.
+    pub fn lock_time(&self) -> Result<LockTime, Error> {
+        let height = u32::try_from(self.height).map_err(|_| Error::TypeConversion)?;
+        LockTime::from_height(height).map_err(|_| Error::TypeConversion)
+    }
 }
 
 /// The set of sBTC requests with additional relevant
@@ -477,7 +544,18 @@ impl SbtcRequests {
             .filter_deposits(&self.deposits)
             .into_iter()
             .take(MAX_DEPOSITS_PER_BITCOIN_PACKAGE);
-        let withdrawals = request_preprocessor.preprocess_withdrawals(&self.withdrawals);
+        // A v3 sweep is one transaction, and `settle` takes at most
+        // MAX_SETTLEMENT_WITHDRAWALS withdrawals. The OP_RETURN alone does
+        // not bound them, since consecutive IDs encode to a few bits each.
+        let max_withdrawals = if self.signer_state.op_return_version.commits_to_settlement() {
+            MAX_SETTLEMENT_WITHDRAWALS
+        } else {
+            usize::MAX
+        };
+        let withdrawals = request_preprocessor
+            .preprocess_withdrawals(&self.withdrawals)
+            .into_iter()
+            .take(max_withdrawals);
 
         // Create a list of requests where each request can be approved on its own.
         let items = deposits.chain(withdrawals);
@@ -491,25 +569,31 @@ impl SbtcRequests {
             max_votes_against,
             max_needs_signature,
             self.signer_utxo_signers,
+            self.signer_state.op_return_version.withdrawal_id_capacity(),
         );
+        // A hidden-key package has keys for a fixed number of positions.
+        let max_transactions = match &self.signer_state.settlement {
+            Some(settlement) => settlement.positions.len(),
+            None => MAX_MEMPOOL_PACKAGE_TX_COUNT as usize,
+        };
+        let packages: Vec<_> = packages
+            .take(max_transactions.min(MAX_MEMPOOL_PACKAGE_TX_COUNT as usize))
+            .collect();
+        // Each transaction of a hidden-key package says how many there are.
+        let mut signer_state = self.signer_state.clone();
+        if let Some(settlement) = signer_state.settlement.as_mut() {
+            settlement.count = packages.len();
+        }
         packages
-            .scan(self.signer_state.clone(), |state, request_refs| {
+            .into_iter()
+            .scan(signer_state, |state, request_refs| {
                 let requests = Requests::new(request_refs);
                 let tx = UnsignedTransaction::new(requests, state);
                 if let Ok(tx_ref) = tx.as_ref() {
-                    state.utxo = tx_ref.new_signer_utxo();
-                    // The first transaction is the only one whose input
-                    // UTXOs that have all been confirmed. Moreover, the
-                    // fees that it sets aside are enough to make up for
-                    // the remaining transactions in the transaction package.
-                    // With that in mind, we do not need to bump their fees
-                    // anymore in order for them to be accepted by the
-                    // network.
-                    state.last_fees = None;
+                    state.advance(tx_ref);
                 }
                 Some(tx)
             })
-            .take(MAX_MEMPOOL_PACKAGE_TX_COUNT as usize)
             .collect()
     }
 
@@ -616,6 +700,19 @@ pub enum DepositSigningKey {
         /// deposit-data preimage is derived from it and the max fee.
         recipient: StacksPrincipal,
     },
+}
+
+impl DepositRequest {
+    /// Return the Stacks principal that the deposit mints to.
+    pub fn recipient(&self) -> Result<clarity::vm::types::PrincipalData, Error> {
+        match &self.signers_public_key {
+            DepositSigningKey::V2 { recipient, .. } => Ok(recipient.clone().into()),
+            DepositSigningKey::V1(_) => {
+                let inputs = sbtc::deposits::DepositScriptInputs::parse(&self.deposit_script)?;
+                Ok(inputs.recipient)
+            }
+        }
+    }
 }
 
 /// The signers in the current signer set that can sign for an input, and
@@ -818,6 +915,7 @@ impl DepositRequest {
                     recipient: request.recipient.clone(),
                 }
             }
+            KeySetId::V3(_) => return Err(Error::UnsupportedHiddenKeyDeposit),
         };
         Ok(Self {
             outpoint: request.outpoint(),
@@ -1018,6 +1116,16 @@ impl<'a> std::ops::Deref for Requests<'a> {
     }
 }
 
+/// Return the IDs of the withdrawals in `reqs`, encoded with idpack for a
+/// sweep's `OP_RETURN`, or nothing if there are none.
+fn encoded_withdrawal_ids(reqs: &Requests) -> Result<Vec<u8>, Error> {
+    let withdrawal_ids: Vec<u64> = reqs.iter().filter_map(|req| req.withdrawal_id()).collect();
+    if withdrawal_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(BitmapSegmenter.package(&withdrawal_ids)?.encode())
+}
+
 impl<'a> Requests<'a> {
     /// Create a new one
     pub fn new(mut request_refs: Vec<RequestRef<'a>>) -> Self {
@@ -1090,6 +1198,18 @@ pub enum BitcoinSignerSet {
         /// The validated, derived Bitcoin spending key set.
         key_set: SignerKeySet,
     },
+    /// A signer set whose next signers' UTXO is locked by hidden custody
+    /// keys that the signers announce to each other.
+    V3 {
+        /// The signer identity keys whose request votes and announcements
+        /// are authoritative.
+        signer_public_keys: BTreeSet<PublicKey>,
+        /// The number of approvals and signatures required.
+        signatures_required: u16,
+        /// The key set for the next signers' UTXO, once it has been built
+        /// from announcements.
+        output: Option<CustodyKeySet>,
+    },
 }
 
 impl BitcoinSignerSet {
@@ -1108,6 +1228,26 @@ impl BitcoinSignerSet {
             .state()
             .registry_signer_set_info()
             .ok_or(Error::NoKeyRotationEvent)?;
+        // Once the settlement contracts hold the protocol, every sweep is
+        // a hidden-key sweep. Between the activation height and the
+        // hand-off there are no sweeps, so that the UTXO that
+        // `sbtc-settlement` is initialized with is never spent by an
+        // earlier kind of sweep.
+        if ctx.state().settlement_active() {
+            return Ok(Self::V3 {
+                signer_public_keys: signer_set_info.signer_set,
+                signatures_required: signer_set_info.signatures_required,
+                output: None,
+            });
+        }
+        if ctx
+            .config()
+            .signer
+            .is_hidden_key_custody_active(chain_tip.block_height)
+        {
+            return Err(Error::HiddenKeyHandoffPending);
+        }
+
         let v2_signing_is_active = ctx
             .config()
             .signer
@@ -1156,9 +1296,9 @@ impl BitcoinSignerSet {
     /// Return the signer identity keys whose request votes are authoritative.
     pub fn signer_public_keys(&self) -> &BTreeSet<PublicKey> {
         match self {
-            Self::V1 { signer_public_keys, .. } | Self::V2 { signer_public_keys, .. } => {
-                signer_public_keys
-            }
+            Self::V1 { signer_public_keys, .. }
+            | Self::V2 { signer_public_keys, .. }
+            | Self::V3 { signer_public_keys, .. } => signer_public_keys,
         }
     }
 
@@ -1167,16 +1307,32 @@ impl BitcoinSignerSet {
         match self {
             Self::V1 { signatures_required, .. } => *signatures_required,
             Self::V2 { key_set, .. } => key_set.signatures_required(),
+            Self::V3 { signatures_required, .. } => *signatures_required,
         }
     }
 
     /// Return the key set that should lock the next signer UTXO.
-    pub fn output_key_set(&self) -> SignerUtxoKeySet {
+    ///
+    /// A v3 set has one only after [`BitcoinSignerSet::set_custody_output`],
+    /// since its keys come from the signers' announcements.
+    pub fn output_key_set(&self) -> Result<SignerUtxoKeySet, Error> {
         match self {
             Self::V1 { aggregate_key, .. } => {
-                SignerUtxoKeySet::V1(XOnlyPublicKey::from(*aggregate_key))
+                Ok(SignerUtxoKeySet::V1(XOnlyPublicKey::from(*aggregate_key)))
             }
-            Self::V2 { key_set, .. } => SignerUtxoKeySet::V2(key_set.clone()),
+            Self::V2 { key_set, .. } => Ok(SignerUtxoKeySet::V2(key_set.clone())),
+            Self::V3 { output, .. } => output
+                .clone()
+                .map(SignerUtxoKeySet::V3)
+                .ok_or(Error::MissingCustodyKeySet),
+        }
+    }
+
+    /// Set the key set of the next v3 signers' UTXO. This does nothing to
+    /// a v1 or v2 set.
+    pub fn set_custody_output(&mut self, key_set: CustodyKeySet) {
+        if let Self::V3 { output, .. } = self {
+            *output = Some(key_set);
         }
     }
 }
@@ -1190,6 +1346,8 @@ pub enum SignerUtxoKeySet {
     /// A script-path UTXO controlled by independent signatures.
     /// The validated `multi_a` signer key set controlling the UTXO.
     V2(SignerKeySet),
+    /// A script-path UTXO like a v2 one, but over hidden custody keys.
+    V3(CustodyKeySet),
 }
 
 impl SignerUtxoKeySet {
@@ -1198,21 +1356,32 @@ impl SignerUtxoKeySet {
         match self {
             Self::V1(public_key) => PublicKeyXOnly::from(*public_key).into(),
             Self::V2(key_set) => key_set.id().into(),
+            Self::V3(key_set) => KeySetId::from_custody_key_set(key_set),
         }
     }
 
     /// Return the witness for spending a signer UTXO locked by this key
     /// set, with placeholder signatures.
     ///
-    /// The v1 witness is a key-path spend and the v2 witness is a
-    /// script-path spend, so the variant determines the witness size.
+    /// The v1 witness is a key-path spend and the v2 and v3 witnesses are
+    /// script-path spends, so the variant determines the witness size.
     fn placeholder_witness(&self) -> Witness {
-        match self {
-            Self::V1(_) => Witness::p2tr_key_spend(&DUMMY_SIGNATURE),
-            Self::V2(key_set) => {
+        match self.script_key_set() {
+            None => Witness::p2tr_key_spend(&DUMMY_SIGNATURE),
+            Some(key_set) => {
                 let signatures = dummy_threshold_signatures(key_set, *V2_DUMMY_SIGNATURE);
                 SignerUtxo::construct_v2_witness(key_set, &signatures)
             }
+        }
+    }
+
+    /// Return the `multi_a` key set of a script-path UTXO, which every v2
+    /// and v3 UTXO is, and `None` for a v1 key-path UTXO.
+    pub fn script_key_set(&self) -> Option<&SignerKeySet> {
+        match self {
+            Self::V1(_) => None,
+            Self::V2(key_set) => Some(key_set),
+            Self::V3(key_set) => Some(key_set.key_set()),
         }
     }
 
@@ -1258,6 +1427,10 @@ impl SignerUtxo {
                 script_pubkey: key_set.script_pubkey(),
             },
             SignerUtxoKeySet::V1(public_key) => Self::new_tx_output(*public_key, self.amount),
+            SignerUtxoKeySet::V3(key_set) => TxOut {
+                value: Amount::from_sat(self.amount),
+                script_pubkey: key_set.script_pubkey(),
+            },
         }
     }
 
@@ -1684,13 +1857,72 @@ impl<'a> UnsignedTransaction<'a> {
         // fee.
         Self::adjust_amounts(&mut tx, tx_fee);
 
-        Ok(Self {
+        let mut unsigned = Self {
             tx,
             requests,
             signer_utxo: state.clone(),
             tx_fee,
             tx_vsize,
-        })
+        };
+
+        if state.op_return_version.commits_to_settlement() {
+            let settlement = unsigned.settlement_data()?;
+            let package = state
+                .settlement
+                .as_ref()
+                .ok_or(Error::MissingSettlementContext)?
+                .package_position()?;
+            let withdrawal_ids = encoded_withdrawal_ids(&unsigned.requests)?;
+            let script =
+                settlement.op_return_script(state.magic_bytes, package, &withdrawal_ids)?;
+            if let Some(output) = unsigned.tx.output.get_mut(1) {
+                output.script_pubkey = script;
+            }
+        }
+
+        Ok(unsigned)
+    }
+
+    /// Return the settlement data of a v3 sweep.
+    ///
+    /// The deposits are in input order with their full amounts, and the
+    /// withdrawal IDs in output order, as the `sbtc-settlement` contract
+    /// expects. The contract charges each request an even share of the
+    /// sweep's fee, which is what [`FeeAssessmentMethod::Even`] assesses.
+    pub fn settlement_data(&self) -> Result<SettlementData, Error> {
+        let context = self
+            .signer_utxo
+            .settlement
+            .as_ref()
+            .ok_or(Error::MissingSettlementContext)?;
+
+        let deposits = self
+            .requests
+            .iter()
+            .filter_map(RequestRef::as_deposit)
+            .map(|deposit| {
+                Ok(SettledDeposit {
+                    outpoint: deposit.outpoint,
+                    amount: deposit.amount,
+                    recipient: deposit.recipient()?,
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+
+        let withdrawals = self
+            .requests
+            .iter()
+            .filter_map(RequestRef::as_withdrawal)
+            .map(|withdrawal| withdrawal.request_id)
+            .collect();
+
+        let settlement = SettlementData {
+            deposits,
+            withdrawals,
+            actions: context.actions.clone(),
+        };
+        settlement.validate()?;
+        Ok(settlement)
     }
 
     /// Constructs the set of digests that need to be signed before broadcasting
@@ -1705,8 +1937,8 @@ impl<'a> UnsignedTransaction<'a> {
     /// 2. The other inputs to the Transaction in the `tx` field are ordered
     ///    the same order as DepositRequests in the `requests` field.
     ///
-    /// The signers' input is a v1 key-path spend or a v2 script-path spend,
-    /// as recorded in its persisted key set.
+    /// The signers' input is a v1 key-path spend or a v2 or v3 script-path
+    /// spend, as recorded in its persisted key set.
     pub fn construct_digests(&self) -> Result<SignatureHashes<'_>, Error> {
         let deposit_requests = self.requests.iter().filter_map(RequestRef::as_deposit);
         let deposit_utxos = deposit_requests.clone().map(DepositRequest::as_tx_out);
@@ -1720,9 +1952,9 @@ impl<'a> UnsignedTransaction<'a> {
         let mut sighasher = SighashCache::new(&self.tx);
         // The signers' UTXO is always the first input in the transaction.
         // Its persisted key set selects the legacy key-spend sighash or the
-        // v2 script-spend sighash.
-        let signer_sighash = match &self.signer_utxo.utxo.key_set {
-            SignerUtxoKeySet::V2(key_set) => {
+        // script-spend sighash.
+        let signer_sighash = match self.signer_utxo.utxo.key_set.script_key_set() {
+            Some(key_set) => {
                 let signing_script = key_set.signing_script();
                 let leaf_hash = TapLeafHash::from_script(&signing_script, LeafVersion::TapScript);
                 sighasher.taproot_script_spend_signature_hash(
@@ -1732,7 +1964,7 @@ impl<'a> UnsignedTransaction<'a> {
                     TapSighashType::Default,
                 )?
             }
-            SignerUtxoKeySet::V1(_) => {
+            None => {
                 sighasher.taproot_key_spend_signature_hash(0, &prevouts, TapSighashType::All)?
             }
         };
@@ -1805,11 +2037,22 @@ impl<'a> UnsignedTransaction<'a> {
             SignerUtxoKeySet::V1(public_key) => {
                 SignerUtxo::new_tx_output(*public_key, signer_output_sats)
             }
+            SignerUtxoKeySet::V3(key_set) => TxOut {
+                value: Amount::from_sat(signer_output_sats),
+                script_pubkey: key_set.script_pubkey(),
+            },
+        };
+
+        // A hidden-key sweep's lock time is the height its keys were
+        // announced for, so a signer can find its keys from the chain.
+        let lock_time = match &state.settlement {
+            Some(settlement) => settlement.lock_time()?,
+            None => LockTime::ZERO,
         };
 
         Ok(Transaction {
             version: Version::TWO,
-            lock_time: LockTime::ZERO,
+            lock_time,
             input: std::iter::once(signer_input).chain(reqs.tx_ins()).collect(),
             output: std::iter::once(signer_output)
                 .chain(Some(Self::new_op_return_output(reqs, state)?))
@@ -1861,15 +2104,17 @@ impl<'a> UnsignedTransaction<'a> {
         data.extend_from_slice(&state.magic_bytes)?;
         data.push(state.op_return_version.to_byte())?;
 
-        // Extract all withdrawal request IDs
-        let withdrawal_ids: Vec<u64> = reqs.iter().filter_map(|req| req.withdrawal_id()).collect();
+        // A v3 sweep has its package position and count, then commits to
+        // its settlement data, which depends on the fee. They have a fixed
+        // size, so we put a placeholder here and fill it in once the fee
+        // is known.
+        if state.op_return_version.commits_to_settlement() {
+            data.extend_from_slice(&[0; SETTLEMENT_PREFIX_SIZE])?;
+        }
 
         // If there are any withdrawal ID's, encode them and add them to the
         // OP_RETURN data.
-        if !withdrawal_ids.is_empty() {
-            let encoded = BitmapSegmenter.package(&withdrawal_ids)?.encode();
-            data.extend_from_slice(&encoded)?;
-        }
+        data.extend_from_slice(&encoded_withdrawal_ids(reqs)?)?;
 
         // Return an error if the data we intend on putting in the OP_RETURN
         // output exceeds the maximum size.
@@ -2255,7 +2500,7 @@ pub trait TxDeconstructor: BitcoinInputsOutputs {
             return Err(Error::SbtcTxMalformed);
         }
 
-        let Some((version, encoded_withdrawal_ids)) =
+        let Some((version, payload)) =
             OpReturnVersion::from_script(&op_return_output.script_pubkey)
         else {
             return Err(Error::SbtcTxOpReturnFormatError);
@@ -2264,6 +2509,9 @@ pub trait TxDeconstructor: BitcoinInputsOutputs {
         if !version.encodes_withdrawal_ids() {
             return Ok(Vec::new());
         }
+        let encoded_withdrawal_ids = version
+            .encoded_withdrawal_ids(payload)
+            .ok_or(Error::SbtcTxOpReturnFormatError)?;
 
         let withdrawal_ids: Vec<_> = Segments::decode(encoded_withdrawal_ids)
             .map_err(Error::IdPackDecode)?
@@ -2362,8 +2610,12 @@ mod tests {
     use rand::distributions::Distribution as _;
     use rand::distributions::Uniform;
     use rand::rngs::OsRng;
+    use sbtc::custody::CustodyKeyAnnouncement;
+    use sbtc::custody::CustodyKeyPath;
+    use sbtc::custody::CustodySeed;
     use sbtc::deposits::DepositScriptInputs;
     use sbtc::deposits::DepositScriptInputsV2;
+    use sbtc::settlement::parse_op_return;
     use secp256k1::Keypair;
     use secp256k1::SecretKey;
     use stacks_common::types::chainstate::StacksAddress;
@@ -2372,6 +2624,7 @@ mod tests {
     use crate::DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX;
     use crate::MAX_MEMPOOL_PACKAGE_TX_COUNT;
     use crate::context::RollingWithdrawalLimits;
+    use crate::custody::resolve_announcements;
     use crate::storage::model::KeySetVersion;
     use crate::testing;
     use crate::testing::btc::base_signer_transaction;
@@ -2781,6 +3034,7 @@ mod tests {
             SignerUtxoKeySet::V2(key_set) => {
                 sign_v2(V2Input::SignerUtxo(key_set), sighashes.signers)
             }
+            SignerUtxoKeySet::V3(_) => panic!("v3 signers' inputs have their own tests"),
         };
         let deposit_witnesses = sighashes
             .deposits
@@ -2886,6 +3140,7 @@ mod tests {
                 last_fees: None,
                 op_return_version: OpReturnVersion::V1,
                 magic_bytes: [0; 2],
+                settlement: None,
             },
             num_signers: 15,
             signer_utxo_signers: InputSigners::unconstrained(),
@@ -2925,6 +3180,7 @@ mod tests {
                 last_fees: None,
                 op_return_version: OpReturnVersion::V1,
                 magic_bytes: [0; 2],
+                settlement: None,
             },
             num_signers: 10,
             signer_utxo_signers: InputSigners::unconstrained(),
@@ -3045,6 +3301,7 @@ mod tests {
                 last_fees: None,
                 op_return_version: OpReturnVersion::V1,
                 magic_bytes: [0; 2],
+                settlement: None,
             },
             num_signers: 15,
             signer_utxo_signers: InputSigners::unconstrained(),
@@ -3091,6 +3348,7 @@ mod tests {
             last_fees: None,
             op_return_version: OpReturnVersion::V2,
             magic_bytes: *b"T3",
+            settlement: None,
         };
         let mut withdrawal = create_withdrawal(100_000, u64::MAX, 0);
         let preprocessor = RequestPreprocessor {
@@ -3218,6 +3476,7 @@ mod tests {
                 last_fees: None,
                 op_return_version: OpReturnVersion::V2,
                 magic_bytes: *b"T3",
+                settlement: None,
             },
             num_signers: 15,
             signer_utxo_signers: InputSigners::unconstrained(),
@@ -3526,6 +3785,7 @@ mod tests {
                     last_fees,
                     op_return_version: OpReturnVersion::V2,
                     magic_bytes: *b"T3",
+                    settlement: None,
                 };
 
                 // The max fees depend on the signer state, including the
@@ -3632,6 +3892,7 @@ mod tests {
                 last_fees: None,
                 op_return_version: OpReturnVersion::V1,
                 magic_bytes: [0; 2],
+                settlement: None,
             },
             num_signers: 5,
             signer_utxo_signers: InputSigners::unconstrained(),
@@ -4057,6 +4318,7 @@ mod tests {
                 last_fees: None,
                 op_return_version: OpReturnVersion::V1,
                 magic_bytes: [0; 2],
+                settlement: None,
             },
             num_signers: 10,
             signer_utxo_signers: InputSigners::unconstrained(),
@@ -4107,6 +4369,306 @@ mod tests {
         assert_eq!(new_utxo.key_set, requests.signer_state.output_key_set);
     }
 
+    /// The chain tip height of the hidden-key packages in these tests.
+    const CUSTODY_TEST_HEIGHT: u64 = 100;
+
+    fn custody_test_seeds() -> Vec<CustodySeed> {
+        (1..=3_u8)
+            .map(|byte| CustodySeed::from([byte; 32]))
+            .collect()
+    }
+
+    /// The settlement context of a package that spends `anchor`, with the
+    /// keys that three signers announce for it, two of which must sign.
+    fn custody_test_settlement(anchor: OutPoint) -> SettlementContext {
+        let announcements: Vec<_> = custody_test_seeds()
+            .iter()
+            .zip(1..=3_u8)
+            .map(|(seed, byte)| {
+                let network_key = SecretKey::from_slice(&[byte; 32]).unwrap();
+                CustodyKeyAnnouncement::from_seed(&network_key, seed, anchor, CUSTODY_TEST_HEIGHT)
+                    .unwrap()
+            })
+            .collect();
+        let signers = announcements
+            .iter()
+            .map(|announcement| PublicKey::from(announcement.signer))
+            .collect();
+        let positions =
+            resolve_announcements(&announcements, &anchor, CUSTODY_TEST_HEIGHT, &signers, 2)
+                .unwrap();
+        SettlementContext {
+            actions: AdminActions::default(),
+            height: CUSTODY_TEST_HEIGHT,
+            positions,
+            position: 0,
+            // A package of one, unless `construct_transactions` builds
+            // more.
+            count: 1,
+            announcements,
+        }
+    }
+
+    /// Each transaction of a hidden-key package locks its new signers'
+    /// UTXO with the keys of its position, has the package's height as its
+    /// lock time, and has its position and the package's size in its
+    /// `OP_RETURN`.
+    #[test]
+    fn v3_packages_use_the_keys_of_each_position() {
+        let anchor = OutPoint::new(Txid::from_byte_array([5; 32]), 0);
+        let settlement = custody_test_settlement(anchor);
+        let input_set = settlement.positions[3].clone();
+
+        // With one vote against allowed, withdrawals that different
+        // signers vote against need their own transactions.
+        let withdrawals: Vec<_> = [0b001, 0b010, 0b100]
+            .map(|bitmap| create_withdrawal(10_000, 5_000, bitmap))
+            .into();
+        let requests = SbtcRequests {
+            deposits: Vec::new(),
+            withdrawals,
+            signer_state: SignerBtcState {
+                output_key_set: SignerUtxoKeySet::V3(settlement.positions[0].clone()),
+                utxo: SignerUtxo {
+                    outpoint: anchor,
+                    amount: 50_000_000,
+                    key_set: SignerUtxoKeySet::V3(input_set),
+                },
+                fee_rate: 1.0,
+                last_fees: None,
+                op_return_version: OpReturnVersion::V3,
+                magic_bytes: *b"T3",
+                settlement: Some(settlement.clone()),
+            },
+            num_signers: 3,
+            signer_utxo_signers: InputSigners::unconstrained(),
+            accept_threshold: 2,
+            sbtc_limits: SbtcLimits::unlimited(),
+            max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
+        };
+
+        let transactions = requests.construct_transactions().unwrap();
+        assert_eq!(transactions.len(), 3);
+        let mut spent = anchor;
+        for (position, unsigned) in transactions.iter().enumerate() {
+            let key_set = &settlement.positions[position];
+            assert_eq!(unsigned.tx.input[0].previous_output, spent);
+            assert_eq!(unsigned.tx.lock_time, settlement.lock_time().unwrap());
+            assert_eq!(unsigned.tx.output[0].script_pubkey, key_set.script_pubkey());
+            let (package, _) = parse_op_return(&unsigned.tx.output[1].script_pubkey).unwrap();
+            assert_eq!(package, PackagePosition::new(position, 3).unwrap());
+            spent = unsigned.new_signer_utxo().outpoint;
+        }
+    }
+
+    /// A hidden-key sweep locks the next signers' UTXO with the announced
+    /// custody keys, commits to its settlement data in output 1, and a
+    /// threshold of the input's custody keys can spend the signers' UTXO
+    /// it consumes.
+    #[test]
+    fn v3_sweep_commits_to_settlement_and_custody_keys_spend_it() {
+        // The input's keys were announced for the package that created
+        // it, at an earlier height.
+        let previous = CustodyKeyPath {
+            outpoint: OutPoint::new(Txid::from_byte_array([4; 32]), 0),
+            height: CUSTODY_TEST_HEIGHT - 3,
+            position: 0,
+        };
+        let spent = OutPoint::new(Txid::from_byte_array([5; 32]), 0);
+        let input_secrets: Vec<SecretKey> = custody_test_seeds()
+            .iter()
+            .map(|seed| seed.derive(&previous).unwrap())
+            .collect();
+        let input_set = CustodyKeySet::new(
+            input_secrets
+                .iter()
+                .map(|key| key.x_only_public_key(SECP256K1).0),
+            2,
+        )
+        .unwrap();
+        let settlement = custody_test_settlement(spent);
+        let output_set = settlement.positions[0].clone();
+
+        let utxo_amount = 500_000;
+        let signer_state = SignerBtcState {
+            output_key_set: SignerUtxoKeySet::V3(output_set.clone()),
+            utxo: SignerUtxo {
+                outpoint: spent,
+                amount: utxo_amount,
+                key_set: SignerUtxoKeySet::V3(input_set.clone()),
+            },
+            fee_rate: 5.0,
+            last_fees: None,
+            op_return_version: OpReturnVersion::V3,
+            magic_bytes: *b"T3",
+            settlement: Some(settlement.clone()),
+        };
+        let withdrawal = create_withdrawal(10_000, 5_000, 0);
+        let requests = Requests::new(vec![RequestRef::Withdrawal(&withdrawal)]);
+        let unsigned = UnsignedTransaction::new(requests, &signer_state).unwrap();
+
+        assert_eq!(unsigned.tx.lock_time, settlement.lock_time().unwrap());
+        let settlement = unsigned.settlement_data().unwrap();
+        assert_eq!(settlement.withdrawals, vec![withdrawal.request_id]);
+        let encoded_ids = BitmapSegmenter
+            .package(&[withdrawal.request_id])
+            .unwrap()
+            .encode();
+        let op_return = &unsigned.tx.output[1].script_pubkey;
+        assert_eq!(
+            op_return,
+            &settlement
+                .op_return_script(*b"T3", PackagePosition::new(0, 1).unwrap(), &encoded_ids)
+                .unwrap()
+        );
+        // The block observer reads the withdrawal IDs after the commitment.
+        let (version, payload) = OpReturnVersion::from_script(op_return).unwrap();
+        let encoded = version.encoded_withdrawal_ids(payload).unwrap();
+        let ids: Vec<u64> = Segments::decode(encoded).unwrap().values().collect();
+        assert_eq!(ids, vec![withdrawal.request_id]);
+        assert_eq!(
+            unsigned.tx.output[0].script_pubkey,
+            output_set.script_pubkey()
+        );
+        assert_eq!(
+            unsigned.new_signer_utxo().key_set,
+            SignerUtxoKeySet::V3(output_set)
+        );
+
+        let sighashes = unsigned.construct_digests().unwrap();
+        let input = V2Input::SignerUtxo(input_set.key_set());
+        let mut collector = SignatureCollector::new(input, sighashes.signers);
+        let message = secp256k1::Message::from(sighashes.signers);
+        let mut witness = None;
+        for key in input_secrets.iter().skip(1) {
+            let keypair = Keypair::from_secret_key(SECP256K1, key);
+            let signature = SECP256K1.sign_schnorr(&message, &keypair);
+            let (public_key, _) = keypair.x_only_public_key();
+            witness = collector.add_signature(public_key, signature).unwrap();
+        }
+        let mut tx = unsigned.tx.clone();
+        tx.input[0].witness = witness.unwrap();
+
+        let prevout = TxOut {
+            value: Amount::from_sat(utxo_amount),
+            script_pubkey: input_set.script_pubkey(),
+        };
+        verify_spend(&tx, &prevout);
+        // The fee was paid for a witness at least this large.
+        let placeholder = SignerUtxoKeySet::V3(input_set).placeholder_witness();
+        assert!(tx.input[0].witness.size() <= placeholder.size());
+    }
+
+    /// The settlement data of a v3 sweep commits to each deposit's full
+    /// amount, and the fee that `sbtc-settlement` computes from it, the
+    /// sweep's fee split evenly and rounded up, is what the signers
+    /// assess for every request.
+    #[test]
+    fn v3_contract_fee_matches_the_signers_assessment() {
+        let spent = OutPoint::new(Txid::from_byte_array([5; 32]), 0);
+        let settlement = custody_test_settlement(spent);
+        let custody_set = settlement.positions[0].clone();
+        let utxo_amount = 500_000;
+        let signer_state = SignerBtcState {
+            output_key_set: SignerUtxoKeySet::V3(custody_set.clone()),
+            utxo: SignerUtxo {
+                outpoint: spent,
+                amount: utxo_amount,
+                key_set: SignerUtxoKeySet::V3(custody_set),
+            },
+            fee_rate: 5.0,
+            last_fees: None,
+            op_return_version: OpReturnVersion::V3,
+            magic_bytes: *b"T3",
+            settlement: Some(settlement),
+        };
+        let deposits = [
+            create_deposit(100_000, 10_000, 0),
+            create_deposit(250_000, 10_000, 0),
+        ];
+        let withdrawal = create_withdrawal(10_000, 10_000, 0);
+        let requests = deposits
+            .iter()
+            .map(RequestRef::Deposit)
+            .chain([RequestRef::Withdrawal(&withdrawal)])
+            .collect();
+        let unsigned = UnsignedTransaction::new(Requests::new(requests), &signer_state).unwrap();
+        let tx_fee = Amount::from_sat(unsigned.tx_fee);
+
+        let data = unsigned.settlement_data().unwrap();
+        // The transaction orders deposits by outpoint, not as given.
+        assert_eq!(data.deposits.len(), deposits.len());
+        for settled in &data.deposits {
+            let deposit = deposits
+                .iter()
+                .find(|deposit| deposit.outpoint == settled.outpoint)
+                .unwrap();
+            assert_eq!(settled.amount, deposit.amount);
+        }
+        assert_eq!(data.withdrawals, vec![withdrawal.request_id]);
+
+        // What the contract computes from the stored signers' UTXO amount,
+        // the committed deposit amounts and the sweep's outputs.
+        let inputs = utxo_amount + data.deposits.iter().map(|d| d.amount).sum::<u64>();
+        let outputs: u64 = unsigned.tx.output.iter().map(|o| o.value.to_sat()).sum();
+        let request_count = (data.deposits.len() + data.withdrawals.len()) as u64;
+        let contract_fee = (inputs - outputs).div_ceil(request_count);
+        assert_eq!(inputs - outputs, unsigned.tx_fee);
+
+        for deposit in &deposits {
+            let fee = FeeAssessment::assess_input_fee(&unsigned, &deposit.outpoint, tx_fee);
+            assert_eq!(fee.unwrap().to_sat(), contract_fee);
+        }
+        let fee = unsigned.assess_output_fee(2, tx_fee).unwrap();
+        assert_eq!(fee.to_sat(), contract_fee);
+    }
+
+    /// A v3 sweep pays at most the withdrawals that `settle` accepts,
+    /// even though their IDs would fit in its OP_RETURN.
+    #[test]
+    fn v3_sweeps_pay_at_most_the_settlement_withdrawal_limit() {
+        let spent = OutPoint::new(Txid::from_byte_array([5; 32]), 0);
+        let settlement = custody_test_settlement(spent);
+        let custody_set = settlement.positions[0].clone();
+
+        let count = MAX_SETTLEMENT_WITHDRAWALS + 50;
+        let withdrawals: Vec<_> = (0..count)
+            .map(|_| create_withdrawal(10_000, 5_000, 0))
+            .collect();
+        // Consecutive IDs take a bit each, so all of them would fit.
+        let ids: Vec<u64> = withdrawals.iter().map(|w| w.request_id).collect();
+        let encoded = BitmapSegmenter.package(&ids).unwrap().encode();
+        assert!(encoded.len() <= OpReturnVersion::V3.withdrawal_id_capacity());
+
+        let requests = SbtcRequests {
+            deposits: Vec::new(),
+            withdrawals,
+            signer_state: SignerBtcState {
+                output_key_set: SignerUtxoKeySet::V3(custody_set.clone()),
+                utxo: SignerUtxo {
+                    outpoint: spent,
+                    amount: 50_000_000,
+                    key_set: SignerUtxoKeySet::V3(custody_set),
+                },
+                fee_rate: 1.0,
+                last_fees: None,
+                op_return_version: OpReturnVersion::V3,
+                magic_bytes: *b"T3",
+                settlement: Some(settlement),
+            },
+            num_signers: 3,
+            signer_utxo_signers: InputSigners::unconstrained(),
+            accept_threshold: 2,
+            sbtc_limits: SbtcLimits::unlimited(),
+            max_deposits_per_bitcoin_tx: DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX,
+        };
+
+        let transactions = requests.construct_transactions().unwrap();
+        let first = transactions.first().unwrap();
+        let settlement = first.settlement_data().unwrap();
+        assert_eq!(settlement.withdrawals.len(), MAX_SETTLEMENT_WITHDRAWALS);
+    }
+
     /// You cannot create sweep transactions that do not service requests.
     #[test]
     fn no_requests_no_sweep() {
@@ -4122,6 +4684,7 @@ mod tests {
             last_fees: None,
             op_return_version: OpReturnVersion::V1,
             magic_bytes: [0; 2],
+            settlement: None,
         };
 
         let requests = Requests::new(Vec::new());
@@ -4156,6 +4719,7 @@ mod tests {
                 last_fees: None,
                 op_return_version: OpReturnVersion::V1,
                 magic_bytes: *b"ST",
+                settlement: None,
             },
             num_signers: 10,
             signer_utxo_signers: InputSigners::unconstrained(),
@@ -4273,6 +4837,7 @@ mod tests {
                 last_fees: None,
                 op_return_version: OpReturnVersion::V1,
                 magic_bytes: [0; 2],
+                settlement: None,
             },
             num_signers: 10,
             signer_utxo_signers: InputSigners::unconstrained(),
@@ -4320,6 +4885,7 @@ mod tests {
                 last_fees: None,
                 op_return_version: OpReturnVersion::V1,
                 magic_bytes: [0; 2],
+                settlement: None,
             },
             num_signers: 10,
             signer_utxo_signers: InputSigners::unconstrained(),
@@ -4373,6 +4939,7 @@ mod tests {
                 last_fees: None,
                 op_return_version: OpReturnVersion::V1,
                 magic_bytes: [0; 2],
+                settlement: None,
             },
             num_signers: 10,
             signer_utxo_signers: InputSigners::unconstrained(),
@@ -4423,6 +4990,7 @@ mod tests {
                 last_fees: None,
                 op_return_version: OpReturnVersion::V2,
                 magic_bytes: [0; 2],
+                settlement: None,
             },
             num_signers: 10,
             signer_utxo_signers: InputSigners::unconstrained(),
@@ -4489,6 +5057,7 @@ mod tests {
                 last_fees: None,
                 op_return_version: OpReturnVersion::V1,
                 magic_bytes: [0; 2],
+                settlement: None,
             },
             num_signers: 10,
             signer_utxo_signers: InputSigners::unconstrained(),
@@ -4591,6 +5160,7 @@ mod tests {
                 last_fees: None,
                 op_return_version: OpReturnVersion::V1,
                 magic_bytes: [0; 2],
+                settlement: None,
             },
             num_signers: 10,
             signer_utxo_signers: InputSigners::unconstrained(),
@@ -4659,6 +5229,7 @@ mod tests {
                 last_fees: None,
                 op_return_version: OpReturnVersion::V1,
                 magic_bytes: [0; 2],
+                settlement: None,
             },
             num_signers: 10,
             signer_utxo_signers: InputSigners::unconstrained(),
@@ -4738,6 +5309,7 @@ mod tests {
                 last_fees: None,
                 op_return_version: OpReturnVersion::V1,
                 magic_bytes: [0; 2],
+                settlement: None,
             },
             num_signers: 10,
             signer_utxo_signers: InputSigners::unconstrained(),
@@ -4785,6 +5357,7 @@ mod tests {
                 last_fees: None,
                 op_return_version: OpReturnVersion::V1,
                 magic_bytes: [0; 2],
+                settlement: None,
             },
             num_signers: 10,
             signer_utxo_signers: InputSigners::unconstrained(),
@@ -4845,6 +5418,7 @@ mod tests {
                 last_fees: None,
                 op_return_version: OpReturnVersion::V1,
                 magic_bytes: [0; 2],
+                settlement: None,
             },
             num_signers: 10,
             signer_utxo_signers: InputSigners::unconstrained(),
@@ -5231,7 +5805,7 @@ mod tests {
                 tx.output[1].script_pubkey = ScriptBuf::new_op_return(*b"T3");
             }
             MalformedOpReturn::UnsupportedVersion => {
-                tx.output[1].script_pubkey = ScriptBuf::new_op_return(*b"T3\x03");
+                tx.output[1].script_pubkey = ScriptBuf::new_op_return(*b"T3\x04");
             }
             MalformedOpReturn::ExtraInstruction => {
                 tx.output[1].script_pubkey = ScriptBuf::builder()
@@ -5303,6 +5877,7 @@ mod tests {
                 last_fees: None,
                 op_return_version: OpReturnVersion::V1,
                 magic_bytes: [0; 2],
+                settlement: None,
             },
             num_signers: 11,
             signer_utxo_signers: InputSigners::unconstrained(),
@@ -5351,6 +5926,7 @@ mod tests {
                 last_fees: None,
                 op_return_version: OpReturnVersion::V1,
                 magic_bytes: [0; 2],
+                settlement: None,
             },
             accept_threshold: 127,
             num_signers: 128,
@@ -5406,6 +5982,7 @@ mod tests {
                 last_fees: None,
                 op_return_version: OpReturnVersion::V1,
                 magic_bytes: [0; 2],
+                settlement: None,
             },
             accept_threshold: 10,
             num_signers: 14,

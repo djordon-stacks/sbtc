@@ -183,6 +183,33 @@ where
         .map_err(serde::de::Error::custom)
 }
 
+/// Parse an optional standard Stacks address.
+pub fn parse_optional_stacks_address<'de, D>(des: D) -> Result<Option<StacksAddress>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(literal) = Option::<String>::deserialize(des)? else {
+        return Ok(None);
+    };
+    PrincipalData::parse_standard_principal(&literal)
+        .map(StacksAddress::from)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
+/// Parse a hex-encoded 32-byte custody seed.
+pub fn custody_seed_deserializer<'de, D>(des: D) -> Result<sbtc::custody::CustodySeed, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let literal = String::deserialize(des)?;
+    let bytes = hex::decode(&literal).map_err(serde::de::Error::custom)?;
+    let seed: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| serde::de::Error::custom("the custody seed must be 32 bytes"))?;
+    Ok(seed.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

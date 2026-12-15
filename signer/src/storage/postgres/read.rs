@@ -99,10 +99,13 @@ struct PgSignerUtxo {
     signer_public_keys: Vec<PublicKeyXOnly>,
     #[sqlx(try_from = "i32")]
     signatures_required: u16,
+    /// The signing script of a v3 key set, and `None` otherwise.
+    signing_script: Option<Vec<u8>>,
 }
 
-impl From<PgSignerUtxo> for SignerUtxo {
-    fn from(pg_txo: PgSignerUtxo) -> Self {
+impl TryFrom<PgSignerUtxo> for SignerUtxo {
+    type Error = Error;
+    fn try_from(pg_txo: PgSignerUtxo) -> Result<Self, Error> {
         let key_set = match pg_txo.key_set_id {
             model::KeySetId::V1(public_key) => SignerUtxoKeySet::V1(public_key.into()),
             model::KeySetId::V2(_) => {
@@ -115,12 +118,18 @@ impl From<PgSignerUtxo> for SignerUtxo {
                     sbtc::SignerKeySet::new_unchecked(public_keys, pg_txo.signatures_required);
                 SignerUtxoKeySet::V2(key_set)
             }
+            model::KeySetId::V3(_) => {
+                let script = pg_txo.signing_script.ok_or(Error::MissingSignerUtxo)?;
+                let key_set =
+                    sbtc::custody::CustodyKeySet::parse(&bitcoin::ScriptBuf::from_bytes(script))?;
+                SignerUtxoKeySet::V3(key_set)
+            }
         };
-        SignerUtxo {
+        Ok(SignerUtxo {
             outpoint: OutPoint::new(pg_txo.txid.into(), pg_txo.output_index),
             amount: pg_txo.amount,
             key_set,
-        }
+        })
     }
 }
 
@@ -273,10 +282,12 @@ impl PgRead {
               , sks.key_set_id
               , sks.signer_public_keys
               , sks.signatures_required
+              , cks.signing_script
             FROM sbtc_signer.bitcoin_tx_outputs AS bo
             JOIN sbtc_signer.bitcoin_transactions AS bt USING (txid)
             JOIN bitcoin_blockchain AS bb USING (block_hash)
             JOIN sbtc_signer.signer_key_sets AS sks USING (script_pubkey)
+            LEFT JOIN sbtc_signer.custody_key_sets AS cks USING (key_set_id)
             LEFT JOIN confirmed_sweeps AS cs
               ON cs.prevout_txid = bo.txid
               AND cs.prevout_output_index = bo.output_index
@@ -293,7 +304,7 @@ impl PgRead {
         .await
         .map_err(Error::SqlxQuery)?;
 
-        Ok(pg_utxo.map(SignerUtxo::from))
+        pg_utxo.map(SignerUtxo::try_from).transpose()
     }
 
     /// Return the height of the earliest block in which a donation UTXO
@@ -1341,6 +1352,7 @@ impl PgRead {
                     recipient: summary.recipient,
                 }
             }
+            model::KeySetId::V3(_) => return Err(Error::UnsupportedHiddenKeyDeposit),
         };
 
         Ok(Some(DepositRequestReport {
@@ -2928,6 +2940,26 @@ impl PgRead {
 }
 
 impl DbRead for PgStore {
+    async fn get_custody_key(
+        &self,
+        public_key: &PublicKey,
+    ) -> Result<Option<model::CustodyKey>, Error> {
+        PgRead::get_custody_key(self.get_connection().await?.as_mut(), public_key).await
+    }
+
+    async fn get_custody_key_set(
+        &self,
+        key_set_id: &model::KeySetId,
+    ) -> Result<Option<sbtc::custody::CustodyKeySet>, Error> {
+        PgRead::get_custody_key_set(self.get_connection().await?.as_mut(), key_set_id).await
+    }
+
+    async fn get_sweep_settlements_spending(
+        &self,
+        prevout: &bitcoin::OutPoint,
+    ) -> Result<Vec<model::SweepSettlement>, Error> {
+        PgRead::get_sweep_settlements_spending(self.get_connection().await?.as_mut(), prevout).await
+    }
     async fn get_bitcoin_block(
         &self,
         block_hash: &model::BitcoinBlockHash,
@@ -3420,6 +3452,26 @@ impl DbRead for PgStore {
 }
 
 impl DbRead for PgTransaction<'_> {
+    async fn get_custody_key(
+        &self,
+        public_key: &PublicKey,
+    ) -> Result<Option<model::CustodyKey>, Error> {
+        PgRead::get_custody_key(self.tx.lock().await.as_mut(), public_key).await
+    }
+
+    async fn get_custody_key_set(
+        &self,
+        key_set_id: &model::KeySetId,
+    ) -> Result<Option<sbtc::custody::CustodyKeySet>, Error> {
+        PgRead::get_custody_key_set(self.tx.lock().await.as_mut(), key_set_id).await
+    }
+
+    async fn get_sweep_settlements_spending(
+        &self,
+        prevout: &bitcoin::OutPoint,
+    ) -> Result<Vec<model::SweepSettlement>, Error> {
+        PgRead::get_sweep_settlements_spending(self.tx.lock().await.as_mut(), prevout).await
+    }
     async fn get_bitcoin_block(
         &self,
         block_hash: &model::BitcoinBlockHash,

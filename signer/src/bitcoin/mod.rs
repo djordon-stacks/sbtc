@@ -4,6 +4,7 @@ use std::future::Future;
 
 use bitcoin::BlockHash;
 use bitcoin::OutPoint;
+use bitcoin::Transaction;
 use bitcoin::Txid;
 
 use bitcoincore_rpc_json::GetMempoolEntryResult;
@@ -51,9 +52,18 @@ pub trait BitcoinInteract: Sync + Send {
         block_hash: &BlockHash,
     ) -> impl Future<Output = Result<Option<BitcoinBlockHeader>, Error>> + Send;
 
-    /// get tx
-    #[cfg(any(test, feature = "testing"))]
+    /// Get the transaction with `txid` in the block with `block_hash`.
+    /// Returns `None` if the block does not have the transaction.
     fn get_tx(
+        &self,
+        txid: &Txid,
+        block_hash: &BlockHash,
+    ) -> impl Future<Output = Result<Option<Transaction>, Error>> + Send;
+
+    /// Get a transaction from the mempool, or from any block when
+    /// bitcoin-core runs with `-txindex`.
+    #[cfg(any(test, feature = "testing"))]
+    fn get_tx_with_index(
         &self,
         txid: &Txid,
     ) -> impl Future<Output = Result<Option<GetTxResponse>, Error>> + Send;
@@ -72,6 +82,15 @@ pub trait BitcoinInteract: Sync + Send {
         &self,
         outpoint: &OutPoint,
     ) -> impl Future<Output = Result<Option<OutPointSummary>, Error>> + Send;
+
+    /// Get the proof that the transaction is in the block, as a merkle
+    /// block that matches only it. Returns `None` if the block does not
+    /// have the transaction.
+    fn get_tx_out_proof(
+        &self,
+        txid: &Txid,
+        block_hash: &BlockHash,
+    ) -> impl Future<Output = Result<Option<bitcoin::MerkleBlock>, Error>> + Send;
 
     /// Get a transaction with additional information about it.
     fn get_tx_info(

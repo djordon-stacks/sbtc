@@ -429,6 +429,25 @@ impl BitcoinCoreClient {
         }
     }
 
+    /// Fetch the transaction with `txid` in the block with `block_hash`,
+    /// using the getrawtransaction RPC with a verbosity of 0 [1]. None is
+    /// returned if the block is unknown or does not have the transaction.
+    ///
+    /// Passing the block hash lets this work without -txindex.
+    ///
+    /// [1]: <https://bitcoincore.org/en/doc/25.0.0/rpc/rawtransactions/getrawtransaction/>
+    pub fn get_tx(
+        &self,
+        txid: &Txid,
+        block_hash: &BlockHash,
+    ) -> Result<Option<Transaction>, Error> {
+        match self.inner.get_raw_transaction(txid, Some(block_hash)) {
+            Ok(tx) => Ok(Some(tx)),
+            Err(BtcRpcError::JsonRpc(JsonRpcError::Rpc(RpcError { code: -5, .. }))) => Ok(None),
+            Err(err) => Err(Error::BitcoinCoreGetTransaction(err, *txid)),
+        }
+    }
+
     /// Fetch and decode raw transaction from bitcoin-core using the
     /// getrawtransaction RPC with a verbosity of 1 [1]. None is returned
     /// if the node cannot find the transaction in a bitcoin block or the
@@ -446,7 +465,7 @@ impl BitcoinCoreClient {
     /// [1]: <https://bitcoincore.org/en/doc/25.0.0/rpc/rawtransactions/getrawtransaction/>
     /// [2]: <https://docs.stacks.co/operate/run-a-node/run-a-pruned-bitcoin-node>
     #[cfg(any(test, feature = "testing"))]
-    pub fn get_tx(&self, txid: &Txid) -> Result<Option<GetTxResponse>, Error> {
+    pub fn get_tx_with_index(&self, txid: &Txid) -> Result<Option<GetTxResponse>, Error> {
         let args = [
             serde_json::to_value(txid).map_err(Error::JsonSerialize)?,
             // This is the verbosity level. The acceptable values are 0, 1,
@@ -518,6 +537,36 @@ impl BitcoinCoreClient {
             })),
             Err(err) => Err(Error::BitcoinCoreGetBlockHash(err, *confirmation_height)),
         }
+    }
+
+    /// Fetch the proof that a transaction is in a block, using the
+    /// `gettxoutproof` RPC.
+    ///
+    /// Bitcoin Core returns a serialized merkle block whose partial merkle
+    /// tree matches only `txid`. Returns `None` if the block does not have
+    /// the transaction or bitcoin-core does not know the block.
+    ///
+    /// <https://bitcoincore.org/en/doc/25.0.0/rpc/blockchain/gettxoutproof/>
+    pub fn get_tx_out_proof(
+        &self,
+        txid: &Txid,
+        block_hash: &BlockHash,
+    ) -> Result<Option<bitcoin::MerkleBlock>, Error> {
+        let args = [
+            serde_json::to_value([txid]).map_err(Error::JsonSerialize)?,
+            serde_json::to_value(block_hash).map_err(Error::JsonSerialize)?,
+        ];
+        let proof_hex = match self.inner.call::<String>("gettxoutproof", &args) {
+            Ok(proof_hex) => proof_hex,
+            Err(BtcRpcError::JsonRpc(JsonRpcError::Rpc(RpcError { code: -5, .. }))) => {
+                return Ok(None);
+            }
+            Err(error) => return Err(Error::BitcoinCoreGetTxOutProof(error, *txid)),
+        };
+        let bytes = hex::decode(proof_hex).map_err(Error::DecodeHexBytes)?;
+        bitcoin::consensus::deserialize(&bytes)
+            .map(Some)
+            .map_err(|error| Error::DecodeMerkleBlock(error, *txid))
     }
 
     /// Fetch and decode raw transaction from bitcoin-core using the
@@ -614,7 +663,7 @@ impl BitcoinCoreClient {
     ///
     /// - This method requires bitcoin-core v25 or later.
     /// - The RPC endpoint does not in itself return raw transaction data, so
-    ///   [`Self::get_tx`] must be used to fetch each transaction separately.
+    ///   [`Self::get_tx_with_index`] must be used to fetch each transaction separately.
     /// - Implementation based on documentation at
     ///   https://bitcoincore.org/en/doc/25.0.0/rpc/blockchain/getmempooldescendants/
     pub fn get_mempool_descendants(&self, txid: &Txid) -> Result<Vec<Txid>, Error> {
@@ -740,9 +789,17 @@ impl BitcoinInteract for BitcoinCoreClient {
         self.get_block_header(block_hash)
     }
 
+    async fn get_tx(
+        &self,
+        txid: &Txid,
+        block_hash: &BlockHash,
+    ) -> Result<Option<Transaction>, Error> {
+        self.get_tx(txid, block_hash)
+    }
+
     #[cfg(any(test, feature = "testing"))]
-    async fn get_tx(&self, txid: &Txid) -> Result<Option<GetTxResponse>, Error> {
-        self.get_tx(txid)
+    async fn get_tx_with_index(&self, txid: &Txid) -> Result<Option<GetTxResponse>, Error> {
+        self.get_tx_with_index(txid)
     }
 
     async fn get_tx_info(
@@ -751,6 +808,14 @@ impl BitcoinInteract for BitcoinCoreClient {
         block_hash: &BlockHash,
     ) -> Result<Option<BitcoinTxInfo>, Error> {
         self.get_tx_info(txid, block_hash)
+    }
+
+    async fn get_tx_out_proof(
+        &self,
+        txid: &Txid,
+        block_hash: &BlockHash,
+    ) -> Result<Option<bitcoin::MerkleBlock>, Error> {
+        self.get_tx_out_proof(txid, block_hash)
     }
 
     async fn estimate_fee_rate(&self, num_blocks: u16) -> Result<f64, Error> {

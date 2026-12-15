@@ -54,6 +54,11 @@ use crate::keys::PublicKey;
 use crate::rotation_readiness::num_ready_signers;
 use crate::stacks::api::AccountInfo;
 use crate::stacks::api::SignerSetInfo;
+use crate::stacks::settlement::InitializeSettlement;
+use crate::stacks::settlement::RejectExpiredWithdrawal;
+use crate::stacks::settlement::SettleCall;
+use crate::stacks::settlement::SettlementContractDeploy;
+use crate::stacks::settlement::UpdateProtocolContract;
 use crate::stacks::wallet::SignerWallet;
 use crate::storage::DbRead;
 use crate::storage::model::BitcoinBlockHash;
@@ -220,6 +225,8 @@ pub enum StacksTx {
     SmartContract(SmartContract),
     /// An STX transfer from a previous signer principal.
     StxTransfer(StxTransferV1),
+    /// A settlement contract deployment from the signers' wallet.
+    SettlementContract(SettlementContractDeploy),
 }
 
 impl AsTxPayload for StacksTx {
@@ -228,6 +235,7 @@ impl AsTxPayload for StacksTx {
             StacksTx::ContractCall(call) => call.tx_payload(),
             StacksTx::SmartContract(deploy) => deploy.tx_payload(),
             StacksTx::StxTransfer(transfer) => transfer.tx_payload(),
+            StacksTx::SettlementContract(deploy) => deploy.tx_payload(),
         }
     }
     fn post_conditions(&self) -> StacksTxPostConditions {
@@ -235,7 +243,14 @@ impl AsTxPayload for StacksTx {
             StacksTx::ContractCall(call) => call.post_conditions(),
             StacksTx::SmartContract(deploy) => deploy.post_conditions(),
             StacksTx::StxTransfer(transfer) => transfer.post_conditions(),
+            StacksTx::SettlementContract(deploy) => deploy.post_conditions(),
         }
+    }
+}
+
+impl From<SettlementContractDeploy> for StacksTx {
+    fn from(val: SettlementContractDeploy) -> Self {
+        StacksTx::SettlementContract(val)
     }
 }
 
@@ -406,6 +421,17 @@ pub enum ContractCall {
     /// Call the `rotate-keys-wrapper` function in the
     /// `sbtc-bootstrap-signers` smart contract.
     RotateKeysV1(Box<RotateKeysV1>),
+    /// Call the `initialize` function in the `sbtc-settlement` smart
+    /// contract.
+    InitializeSettlement(Box<InitializeSettlement>),
+    /// Call the `update-protocol-contract-wrapper` function in the
+    /// `sbtc-bootstrap-signers` smart contract.
+    UpdateProtocolContract(Box<UpdateProtocolContract>),
+    /// Call the `settle` function in the `sbtc-settlement` smart contract.
+    Settle(Box<SettleCall>),
+    /// Call the `reject` function in the `sbtc-settlement` smart
+    /// contract.
+    RejectExpiredWithdrawal(Box<RejectExpiredWithdrawal>),
 }
 
 impl AsTxPayload for ContractCall {
@@ -415,6 +441,10 @@ impl AsTxPayload for ContractCall {
             ContractCall::CompleteDepositV1(contract) => contract.tx_payload(),
             ContractCall::RejectWithdrawalV1(contract) => contract.tx_payload(),
             ContractCall::RotateKeysV1(contract) => contract.tx_payload(),
+            ContractCall::InitializeSettlement(contract) => contract.tx_payload(),
+            ContractCall::UpdateProtocolContract(contract) => contract.tx_payload(),
+            ContractCall::Settle(contract) => contract.tx_payload(),
+            ContractCall::RejectExpiredWithdrawal(contract) => contract.tx_payload(),
         }
     }
     fn post_conditions(&self) -> StacksTxPostConditions {
@@ -429,6 +459,16 @@ impl AsTxPayload for ContractCall {
                 AsContractCall::post_conditions(contract.deref())
             }
             ContractCall::RotateKeysV1(contract) => {
+                AsContractCall::post_conditions(contract.deref())
+            }
+            ContractCall::InitializeSettlement(contract) => {
+                AsContractCall::post_conditions(contract.deref())
+            }
+            ContractCall::UpdateProtocolContract(contract) => {
+                AsContractCall::post_conditions(contract.deref())
+            }
+            ContractCall::Settle(contract) => AsContractCall::post_conditions(contract.deref()),
+            ContractCall::RejectExpiredWithdrawal(contract) => {
                 AsContractCall::post_conditions(contract.deref())
             }
         }
@@ -1728,6 +1768,18 @@ pub enum SmartContract {
     /// The sbtc-bootstrap-signers contract. Can be deployed after the
     /// sbtc-token contract.
     SbtcBootstrapSigners,
+    /// The sbtc-bitcoin contract, for parsing and verifying Bitcoin data.
+    /// It is deployed for hidden-key custody, from the signers' wallet.
+    SbtcBitcoin,
+    /// The sbtc-settlement-deposit contract, which takes the deposit role
+    /// at the hand-off to hidden-key custody.
+    SbtcSettlementDeposit,
+    /// The sbtc-settlement-withdrawal contract, which takes the
+    /// withdrawal role at the hand-off to hidden-key custody.
+    SbtcSettlementWithdrawal,
+    /// The sbtc-settlement contract, which takes the governance role at
+    /// the hand-off to hidden-key custody.
+    SbtcSettlement,
 }
 
 impl std::fmt::Display for SmartContract {
@@ -1771,6 +1823,10 @@ impl SmartContract {
             SmartContract::SbtcDeposit => "sbtc-deposit",
             SmartContract::SbtcWithdrawal => "sbtc-withdrawal",
             SmartContract::SbtcBootstrapSigners => "sbtc-bootstrap-signers",
+            SmartContract::SbtcBitcoin => "sbtc-bitcoin",
+            SmartContract::SbtcSettlementDeposit => "sbtc-settlement-deposit",
+            SmartContract::SbtcSettlementWithdrawal => "sbtc-settlement-withdrawal",
+            SmartContract::SbtcSettlement => "sbtc-settlement",
         }
     }
 
@@ -1791,6 +1847,18 @@ impl SmartContract {
             }
             SmartContract::SbtcBootstrapSigners => {
                 include_str!("../../../contracts/contracts/sbtc-bootstrap-signers.clar")
+            }
+            SmartContract::SbtcBitcoin => {
+                include_str!("../../../contracts/contracts/sbtc-bitcoin.clar")
+            }
+            SmartContract::SbtcSettlementDeposit => {
+                include_str!("../../../contracts/contracts/sbtc-settlement-deposit.clar")
+            }
+            SmartContract::SbtcSettlementWithdrawal => {
+                include_str!("../../../contracts/contracts/sbtc-settlement-withdrawal.clar")
+            }
+            SmartContract::SbtcSettlement => {
+                include_str!("../../../contracts/contracts/sbtc-settlement.clar")
             }
         }
     }
@@ -1823,6 +1891,12 @@ impl SmartContract {
     where
         C: Context + Send + Sync,
     {
+        // The settlement contracts are deployed with their references to
+        // the original contracts qualified, through
+        // `SettlementContractDeploy`.
+        if !SMART_CONTRACTS.contains(self) {
+            return Err(Error::SettlementContractAsSmartContract(*self));
+        }
         let stacks = ctx.get_stacks_client();
         if self.is_deployed(&stacks, &req_ctx.deployer).await? {
             return Err(Error::ContractAlreadyDeployed(self.contract_name()));

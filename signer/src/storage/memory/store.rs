@@ -127,6 +127,15 @@ pub struct Store {
 
     /// Stored P2P peers
     pub p2p_peers: HashMap<(PeerId, PublicKey), model::P2PPeer>,
+
+    /// Witness scripts of v3 key sets.
+    pub custody_key_sets: BTreeMap<model::KeySetId, sbtc::custody::CustodyKeySet>,
+
+    /// This signer's custody keys, by public key.
+    pub custody_keys: BTreeMap<PublicKey, model::CustodyKey>,
+
+    /// Settlement data of validated sweeps.
+    pub sweep_settlements: HashMap<model::BitcoinTxId, model::SweepSettlement>,
 }
 
 impl Store {

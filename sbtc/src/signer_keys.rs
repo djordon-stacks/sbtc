@@ -128,6 +128,9 @@ pub struct SignerKeySet {
     public_keys: BTreeSet<XOnlyPublicKey>,
     /// The number of signatures required to spend an output.
     signatures_required: u16,
+    /// The unspendable Taproot internal key of the output. It is
+    /// [`crate::V2_UNSPENDABLE_TAPROOT_KEY`] for v2 key sets.
+    internal_key: XOnlyPublicKey,
 }
 
 impl SignerKeySet {
@@ -155,6 +158,7 @@ impl SignerKeySet {
         Ok(Self {
             public_keys,
             signatures_required,
+            internal_key: *crate::V2_UNSPENDABLE_TAPROOT_KEY,
         })
     }
 
@@ -170,7 +174,13 @@ impl SignerKeySet {
         Self {
             public_keys: public_keys.into_iter().collect(),
             signatures_required,
+            internal_key: *crate::V2_UNSPENDABLE_TAPROOT_KEY,
         }
+    }
+
+    /// Return this key set with another unspendable internal key.
+    pub(crate) fn with_internal_key(self, internal_key: XOnlyPublicKey) -> Self {
+        Self { internal_key, ..self }
     }
 
     /// Return the, independently signing x-only public keys locking the
@@ -283,7 +293,7 @@ impl SignerKeySet {
     pub fn taproot(&self) -> TaprootSpendInfo {
         let (script, leaf_version) = self.script_and_leaf_version();
         let node = NodeInfo::new_leaf_with_ver(script, leaf_version);
-        TaprootSpendInfo::from_node_info(SECP256K1, *crate::V2_UNSPENDABLE_TAPROOT_KEY, node)
+        TaprootSpendInfo::from_node_info(SECP256K1, self.internal_key, node)
     }
 
     /// Construct the signer UTXO scriptPubKey.
@@ -323,7 +333,7 @@ impl SignerKeySet {
             .collect::<Vec<_>>();
         format!(
             "tr({},multi_a({},{}))",
-            *crate::V2_UNSPENDABLE_TAPROOT_KEY,
+            self.internal_key,
             self.signatures_required,
             keys.join(",")
         )

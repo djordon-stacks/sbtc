@@ -142,6 +142,7 @@ describe("sBTC registry contract", () => {
       expect(rovOk(token.getBalance(alice))).toEqual(
         defaultAmount + defaultMaxFee
       );
+      const burnHeightAtInit = simnet.burnBlockHeight;
       txOk(
         withdrawal.initiateWithdrawalRequest({
           amount: defaultAmount,
@@ -160,7 +161,7 @@ describe("sBTC registry contract", () => {
         recipient: alicePoxAddr,
         amount: defaultAmount,
         maxFee: 10n,
-        blockHeight: BigInt(2n),
+        blockHeight: BigInt(burnHeightAtInit),
         status: null,
       });
     });

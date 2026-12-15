@@ -8,6 +8,10 @@ use bitcoin::Txid;
 /// Errors
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// A merkle block does not prove the inclusion of exactly the given
+    /// transaction.
+    #[error("the merkle block does not prove the inclusion of transaction {0}")]
+    InvalidMerkleProof(bitcoin::Txid),
     /// A v2 deposit request did not include its recipient.
     #[error("v2 deposit request is missing the recipient")]
     MissingV2DepositRecipient,
@@ -37,6 +41,75 @@ pub enum Error {
         signer_count: usize,
         /// The maximum supported number of signing keys.
         max_signers: usize,
+    },
+    /// A custody key set has an invalid threshold for its number of keys.
+    #[error("invalid custody threshold {signatures_required} for {signer_count} keys")]
+    InvalidCustodyThreshold {
+        /// The requested signing threshold.
+        signatures_required: u16,
+        /// The number of keys in the set.
+        signer_count: usize,
+    },
+    /// A custody key set contains the same key twice.
+    #[error("custody key set contains a duplicate key")]
+    DuplicateCustodyKey,
+    /// A custody signing script did not have the canonical form.
+    #[error("invalid custody signing script")]
+    InvalidCustodyScript,
+    /// BIP32 derivation failed.
+    #[error("BIP32 derivation failed: {0}")]
+    Bip32(#[source] bitcoin::bip32::Error),
+    /// A custody key announcement carried an invalid proof of possession.
+    #[error("invalid proof of possession for custody key {0}")]
+    InvalidProofOfPossession(secp256k1::PublicKey),
+    /// A custody key announcement was not signed by the announcing signer.
+    #[error("invalid announcement signature from signer {0}")]
+    InvalidAnnouncementSignature(secp256k1::PublicKey),
+    /// Settlement data has more deposits than `settle` takes.
+    #[error("settlement data has {0} deposits, more than the {max} that settle takes", max = crate::settlement::MAX_SETTLEMENT_DEPOSITS)]
+    TooManySettledDeposits(usize),
+    /// Settlement data has more withdrawals than `settle` takes.
+    #[error("settlement data has {0} withdrawals, more than the {max} that settle takes", max = crate::settlement::MAX_SETTLEMENT_WITHDRAWALS)]
+    TooManySettledWithdrawals(usize),
+    /// Admin actions move more roles than `settle` takes.
+    #[error("admin actions move {0} roles, more than the {max} that settle takes", max = crate::settlement::MAX_SETTLEMENT_ROLE_CHANGES)]
+    TooManyRoleChanges(usize),
+    /// A new token name is not ASCII or is longer than `settle` takes.
+    #[error("token name {0:?} is not ASCII or is longer than {max} bytes", max = crate::settlement::MAX_TOKEN_NAME_LENGTH)]
+    InvalidTokenName(String),
+    /// A new token symbol is not ASCII or is longer than `settle` takes.
+    #[error("token symbol {0:?} is not ASCII or is longer than {max} bytes", max = crate::settlement::MAX_TOKEN_SYMBOL_LENGTH)]
+    InvalidTokenSymbol(String),
+    /// A new token URI is longer than `settle` takes.
+    #[error("token URI has {0} characters, more than {max}", max = crate::settlement::MAX_TOKEN_URI_LENGTH)]
+    TokenUriTooLong(usize),
+    /// A key rotation has too few or too many keys, or a threshold that
+    /// is not more than half of them.
+    #[error("key rotation to {signatures_required} of {keys} keys is invalid")]
+    InvalidKeyRotation {
+        /// The number of keys in the new set.
+        keys: usize,
+        /// The new set's threshold.
+        signatures_required: u16,
+    },
+    /// Settlement data that passed validation could not be built as a
+    /// Clarity value.
+    #[error("could not build the settlement data as a Clarity value: {0}")]
+    SettlementClarityValue(#[source] Box<clarity::vm::errors::Error>),
+    /// The settlement data's Clarity value could not be serialized.
+    #[error("could not serialize the settlement data: {0:?}")]
+    SettlementSerialization(Box<clarity::vm::errors::InterpreterError>),
+    /// The data of a settlement `OP_RETURN` is too long for one push.
+    #[error("could not push the settlement OP_RETURN data: {0}")]
+    SettlementOpReturnData(#[source] bitcoin::script::PushBytesError),
+    /// A sweep's position in its package is not less than the package's
+    /// size, or the package is larger than a package can be.
+    #[error("invalid package position {position} of {count} sweeps")]
+    InvalidPackagePosition {
+        /// The sweep's position in its package.
+        position: usize,
+        /// The number of sweeps in the package.
+        count: usize,
     },
     /// A v2 signer UTXO script did not have the canonical `multi_a` form.
     #[error("invalid v2 signer script")]

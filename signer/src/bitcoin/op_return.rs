@@ -8,6 +8,14 @@ use bitcoin::Script;
 use bitcoin::Transaction;
 use bitcoin::opcodes::all::OP_RETURN;
 use bitcoin::script::Instruction;
+use sbtc::settlement::SETTLEMENT_OP_RETURN_HEADER_SIZE;
+
+use crate::bitcoin::utxo::OP_RETURN_AVAILABLE_SIZE;
+
+/// The size of the package position, package count and settlement
+/// commitment at the start of a v3 sweep's `OP_RETURN` data, after the
+/// magic bytes and version byte and before the encoded withdrawal IDs.
+pub const SETTLEMENT_PREFIX_SIZE: usize = SETTLEMENT_OP_RETURN_HEADER_SIZE - 3;
 
 /// The version byte in a sweep transaction's `OP_RETURN` output.
 ///
@@ -38,6 +46,11 @@ enum Version {
     /// Withdrawal IDs are encoded with idpack and fees are split evenly
     /// across requests.
     V2 = 2,
+    /// The data is the sweep's package position and count, the SHA-256
+    /// commitment to its settlement data, and then the withdrawal IDs
+    /// encoded with idpack, and fees are split evenly across requests.
+    /// See [`sbtc::settlement`].
+    V3 = 3,
 }
 
 /// The rule used to apportion a sweep transaction's miner fee to requests.
@@ -60,6 +73,10 @@ impl OpReturnVersion {
     /// across requests.
     pub const V2: Self = Self(Version::V2);
 
+    /// The data commits to the sweep's settlement data and fees are split
+    /// evenly across requests.
+    pub const V3: Self = Self(Version::V3);
+
     /// Return the byte that encodes this version in the `OP_RETURN`.
     pub fn to_byte(self) -> u8 {
         self.0 as u8
@@ -70,14 +87,40 @@ impl OpReturnVersion {
     pub fn fee_assessment_method(self) -> FeeAssessmentMethod {
         match self.0 {
             Version::V0 | Version::V1 => FeeAssessmentMethod::Proportional,
-            Version::V2 => FeeAssessmentMethod::Even,
+            Version::V2 | Version::V3 => FeeAssessmentMethod::Even,
         }
     }
 
     /// Return whether the `OP_RETURN` data after the header can hold the
     /// IDs of the withdrawals serviced by the sweep.
     pub fn encodes_withdrawal_ids(self) -> bool {
-        self.0 != Version::V0
+        matches!(self.0, Version::V1 | Version::V2 | Version::V3)
+    }
+
+    /// Return the encoded withdrawal IDs in `payload`, the `OP_RETURN`
+    /// data after the header, or `None` if this version does not encode
+    /// them or the payload is too short to hold the package and the
+    /// settlement commitment.
+    pub fn encoded_withdrawal_ids(self, payload: &[u8]) -> Option<&[u8]> {
+        match self.0 {
+            Version::V0 => None,
+            Version::V1 | Version::V2 => Some(payload),
+            Version::V3 => payload.get(SETTLEMENT_PREFIX_SIZE..),
+        }
+    }
+
+    /// Return the number of bytes of `OP_RETURN` data that a sweep with
+    /// this version has for encoded withdrawal IDs.
+    pub fn withdrawal_id_capacity(self) -> usize {
+        match self.0 {
+            Version::V3 => OP_RETURN_AVAILABLE_SIZE - SETTLEMENT_PREFIX_SIZE,
+            Version::V0 | Version::V1 | Version::V2 => OP_RETURN_AVAILABLE_SIZE,
+        }
+    }
+
+    /// Return whether the `OP_RETURN` data is a settlement commitment.
+    pub fn commits_to_settlement(self) -> bool {
+        self.0 == Version::V3
     }
 
     /// Return the version that the given byte encodes, if it is known.
@@ -86,6 +129,7 @@ impl OpReturnVersion {
             0 => Version::V0,
             1 => Version::V1,
             2 => Version::V2,
+            3 => Version::V3,
             _ => return None,
         };
         Some(Self(version))
@@ -138,6 +182,7 @@ mod tests {
     #[test_case(0, FeeAssessmentMethod::Proportional, false; "version 0")]
     #[test_case(1, FeeAssessmentMethod::Proportional, true; "version 1")]
     #[test_case(2, FeeAssessmentMethod::Even, true; "version 2")]
+    #[test_case(3, FeeAssessmentMethod::Even, true; "version 3")]
     fn parsed_version_rules(byte: u8, fee_method: FeeAssessmentMethod, encodes_ids: bool) {
         let script = ScriptBuf::new_op_return([b'T', b'3', byte, 42]);
 
@@ -149,10 +194,33 @@ mod tests {
         assert_eq!(payload, [42]);
     }
 
+    /// A v3 sweep's withdrawal IDs follow the package and the settlement
+    /// commitment, and have that much less room.
+    #[test]
+    fn v3_withdrawal_ids_follow_the_commitment() {
+        let mut data = vec![b'T', b'3', 3, 0, 1];
+        data.extend_from_slice(&[9; 32]);
+        data.extend_from_slice(&[1, 2, 3]);
+        let script = ScriptBuf::new_op_return(
+            <&bitcoin::script::PushBytes>::try_from(data.as_slice()).unwrap(),
+        );
+
+        let (version, payload) = OpReturnVersion::from_script(&script).unwrap();
+        assert_eq!(
+            version.encoded_withdrawal_ids(payload),
+            Some([1, 2, 3].as_slice())
+        );
+        assert_eq!(version.encoded_withdrawal_ids(&[9; 33]), None);
+        assert_eq!(
+            version.withdrawal_id_capacity() + SETTLEMENT_PREFIX_SIZE,
+            OpReturnVersion::V2.withdrawal_id_capacity()
+        );
+    }
+
     /// Bytes past the last known version do not parse.
     #[test]
     fn unknown_version_byte_does_not_parse() {
-        let script = ScriptBuf::new_op_return([b'T', b'3', 3]);
+        let script = ScriptBuf::new_op_return([b'T', b'3', 4]);
 
         assert_eq!(OpReturnVersion::from_script(&script), None);
     }

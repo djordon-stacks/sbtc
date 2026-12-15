@@ -9,6 +9,7 @@ pub mod blocklist_client;
 pub mod codec;
 pub mod config;
 pub mod context;
+pub mod custody;
 pub mod dkg;
 pub mod ecdsa;
 pub mod emily_client;

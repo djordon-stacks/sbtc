@@ -3,6 +3,9 @@ use std::borrow::Cow;
 
 use bitcoin::script::PushBytesError;
 use blockstack_lib::types::chainstate::StacksAddress;
+use clarity::vm::Value as ClarityValue;
+use clarity::vm::types::PrincipalData;
+use sbtc::settlement::ProtocolRole;
 
 use crate::bitcoin::validation::InputValidationResult;
 use crate::bitcoin::validation::WithdrawalCapContext;
@@ -14,9 +17,12 @@ use crate::keys::PublicKey;
 use crate::keys::PublicKeyXOnly;
 use crate::stacks::contracts::DepositValidationError;
 use crate::stacks::contracts::RotateKeysValidationError;
+use crate::stacks::contracts::SmartContract;
 use crate::stacks::contracts::StxTransferErrorMsg;
 use crate::stacks::contracts::WithdrawalAcceptValidationError;
 use crate::stacks::contracts::WithdrawalRejectValidationError;
+use crate::stacks::settlement::SettlementContractDeploy;
+use crate::stacks::settlement::SettlementUtxo;
 use crate::storage::model::BitcoinBlockHash;
 use crate::storage::model::KeySetId;
 use crate::storage::model::SigHash;
@@ -184,6 +190,10 @@ pub enum Error {
     /// Received an error in response to getrawtransaction RPC call
     #[error("failed to retrieve the raw transaction for txid {1} from bitcoin-core. {0}")]
     BitcoinCoreGetTransaction(#[source] bitcoincore_rpc::Error, bitcoin::Txid),
+
+    /// Received an error in response to gettxoutproof RPC call
+    #[error("failed to get the merkle proof for transaction {1} from bitcoin-core: {0}")]
+    BitcoinCoreGetTxOutProof(#[source] bitcoincore_rpc::Error, bitcoin::Txid),
 
     /// Error when creating an RPC client to bitcoin-core
     #[error("could not create RPC client to {1}: {0}")]
@@ -354,6 +364,11 @@ pub enum Error {
     /// Parsing the Hex Error
     #[error("could not decode the bitcoin block: {0}")]
     DecodeBitcoinBlock(#[source] bitcoin::consensus::encode::Error),
+
+    /// The merkle block that bitcoin-core returned from `gettxoutproof`
+    /// could not be decoded.
+    #[error("could not decode the merkle proof for transaction {1}: {0}")]
+    DecodeMerkleBlock(#[source] bitcoin::consensus::encode::Error, bitcoin::Txid),
 
     /// Parsing the Hex Error
     #[error("could not decode the bitcoin transaction: {0}")]
@@ -607,6 +622,195 @@ pub enum Error {
     /// Missing signer utxo
     #[error("missing signer utxo")]
     MissingSignerUtxo,
+
+    /// A deposit is locked to a hidden-key set, which only ever locks the
+    /// signers' UTXO.
+    #[error("deposits to a hidden-key set are not supported")]
+    UnsupportedHiddenKeyDeposit,
+
+    /// A hidden-key sweep package has more transactions than the
+    /// announcements have key positions.
+    #[error("hidden-key sweep package has {0} transactions, more than the announced key positions")]
+    HiddenKeyPackageLength(usize),
+
+    /// A hidden-key sweep proposal has more deposits or withdrawals than
+    /// `settle` accepts, so the sweep could never settle.
+    #[error(
+        "hidden-key sweep has {deposits} deposits and {withdrawals} withdrawals, more than settle accepts"
+    )]
+    HiddenKeyPackageTooLarge {
+        /// The number of deposits in the proposal.
+        deposits: usize,
+        /// The number of withdrawals in the proposal.
+        withdrawals: usize,
+    },
+
+    /// A sweep proposal for a v1 or v2 signer set carried announcements.
+    #[error("custody key announcements in a sweep that does not use them")]
+    UnexpectedCustodyAnnouncements,
+
+    /// Hidden-key custody is active, but the settlement contracts do not
+    /// hold the protocol yet, so no sweeps can be made.
+    #[error("waiting for the hand-off to the settlement contracts")]
+    HiddenKeyHandoffPending,
+
+    /// Hidden-key custody has not reached its activation height.
+    #[error("hidden-key custody is not active")]
+    HiddenKeyCustodyInactive,
+
+    /// A settlement contract deployment is not of a settlement contract,
+    /// or names other addresses than the configured ones.
+    #[error("unexpected settlement contract deployment {0:?}")]
+    UnexpectedSettlementContractDeploy(Box<SettlementContractDeploy>),
+
+    /// A settlement contract was proposed as a deployment of an original
+    /// sBTC contract, which would not qualify its references to them.
+    #[error("{0} must be deployed as a settlement contract")]
+    SettlementContractAsSmartContract(SmartContract),
+
+    /// A settlement contract call names another `sbtc-settlement`
+    /// deployer than the configured one.
+    #[error("unexpected sbtc-settlement deployer {0}")]
+    UnexpectedSettlementDeployer(StacksAddress),
+
+    /// An `update-protocol-contract-wrapper` call names another deployer
+    /// of the original sBTC contracts than the configured one.
+    #[error("unexpected deployer {0} of the original sBTC contracts")]
+    UnexpectedSbtcDeployer(StacksAddress),
+
+    /// An `initialize` call was proposed after `sbtc-settlement` was
+    /// initialized.
+    #[error("sbtc-settlement is already initialized")]
+    SettlementAlreadyInitialized,
+
+    /// A `settle` or `reject` call was proposed before this signer read
+    /// an initialized `sbtc-settlement`.
+    #[error("sbtc-settlement is not initialized")]
+    SettlementNotInitialized,
+
+    /// An `initialize` call names another signers' UTXO than ours.
+    #[error("initialize names the signers' UTXO {proposed:?}, expected {expected:?}")]
+    UnexpectedSettlementUtxo {
+        /// The signers' UTXO in the proposed call.
+        proposed: Box<SettlementUtxo>,
+        /// Our signers' UTXO at the chain tip.
+        expected: Box<SettlementUtxo>,
+    },
+
+    /// An `initialize` call was proposed while requests swept before the
+    /// hand-off still need their completion.
+    #[error("{deposits} swept deposits and {withdrawals} swept withdrawals are not completed")]
+    SweptRequestsNotCompleted {
+        /// The number of swept deposits without a completion.
+        deposits: usize,
+        /// The number of swept withdrawals without a completion.
+        withdrawals: usize,
+    },
+
+    /// A mempool transaction spends the signers' UTXO, so it may not stay
+    /// the signers' UTXO.
+    #[error("a mempool transaction spends the signers' UTXO {0}")]
+    SignerUtxoBeingSpent(bitcoin::OutPoint),
+
+    /// A role would move to another contract than its settlement
+    /// contract.
+    #[error("the {role:?} role would move to {contract}, not its settlement contract")]
+    UnexpectedRoleContract {
+        /// The role to move.
+        role: ProtocolRole,
+        /// The contract that would take it.
+        contract: PrincipalData,
+    },
+
+    /// A role would move before its turn in the hand-off.
+    #[error("the {0:?} role would move out of order")]
+    RoleMovedOutOfOrder(ProtocolRole),
+
+    /// A `settle` call is not the one this signer would make for the
+    /// sweep that spends the signers' UTXO in `sbtc-settlement`.
+    #[error("unexpected settle call for sweep {0}")]
+    UnexpectedSettleCall(bitcoin::Txid),
+
+    /// The merkle branch of a `settle` call has more hashes than
+    /// `settle` takes.
+    #[error("the merkle branch of sweep {txid} has {length} hashes, more than settle takes")]
+    SettleMerkleBranchTooLong {
+        /// The sweep's txid.
+        txid: bitcoin::Txid,
+        /// The number of hashes in the branch.
+        length: usize,
+    },
+
+    /// The settlement data of a `settle` call is not a Clarity value.
+    #[error("the settlement data of sweep {1} is not a Clarity value: {0}")]
+    InvalidSettlementData(#[source] blockstack_lib::codec::Error, bitcoin::Txid),
+
+    /// A `reject` call is for a withdrawal request that is not pending,
+    /// or whose deadline is after the expiry height of `sbtc-settlement`.
+    #[error("withdrawal request {0} cannot be rejected through sbtc-settlement yet")]
+    SettlementRejectNotDue(u64),
+
+    /// `get-signers-utxo` of `sbtc-settlement` returned a value of the
+    /// wrong type.
+    #[error("unexpected signers' UTXO from sbtc-settlement: {0:?}")]
+    InvalidSettlementUtxoResponse(Box<ClarityValue>),
+
+    /// `get-expiry-height` of `sbtc-settlement` returned a value of the
+    /// wrong type.
+    #[error("unexpected expiry height from sbtc-settlement: {0:?}")]
+    InvalidSettlementExpiryHeight(Box<ClarityValue>),
+
+    /// `sbtc-settlement` returned a signers' UTXO but no expiry height,
+    /// which it always has once initialized.
+    #[error("sbtc-settlement has a signers' UTXO but no expiry height")]
+    MissingSettlementExpiryHeight,
+
+    /// `get-active-protocol` of `sbtc-registry` returned a value of the
+    /// wrong type.
+    #[error("unexpected active protocol for the {0:?} role: {1:?}")]
+    InvalidActiveProtocolResponse(ProtocolRole, Box<ClarityValue>),
+
+    /// Hidden-key custody is used but not configured.
+    #[error("hidden-key custody is not configured")]
+    HiddenKeyCustodyNotConfigured,
+
+    /// A custody key does not belong to this signer or does not match its
+    /// derivation.
+    #[error("custody key does not match this signer's key")]
+    CustodyKeyMismatch,
+
+    /// A sweep proposal's new key set leaves out this signer's key for
+    /// that package position.
+    #[error("the proposed key set leaves out this signer's key for {0}")]
+    OwnCustodyKeyMissing(sbtc::custody::CustodyKeyPath),
+
+    /// A custody key announcement came from a signer outside the set, was
+    /// relayed by another peer, or duplicates the signer's announcement.
+    #[error("invalid custody key announcement from {0}")]
+    CustodyAnnouncementSigner(PublicKey),
+
+    /// A custody key announcement is bound to a different signers' UTXO.
+    #[error("custody key announcement for the wrong outpoint {0}")]
+    CustodyAnnouncementOutpoint(bitcoin::OutPoint),
+
+    /// Fewer signers announced custody keys than a key set must have.
+    #[error("{announced} custody key announcements, {required} required")]
+    TooFewCustodyAnnouncements {
+        /// The number of announcements.
+        announced: usize,
+        /// The fewest keys a key set may have.
+        required: usize,
+    },
+
+    /// A v3 signer set has no key set for its next signers' UTXO, because
+    /// it has not been built from the signers' announcements.
+    #[error("the next v3 signers' UTXO key set has not been built from announcements")]
+    MissingCustodyKeySet,
+
+    /// A v3 sweep was built without the settlement context its
+    /// `OP_RETURN` commits to, or a request's fee could not be assessed.
+    #[error("missing or invalid settlement context for a v3 sweep")]
+    MissingSettlementContext,
 
     /// This happens when we cannot find the key set locking the signers'
     /// UTXO.

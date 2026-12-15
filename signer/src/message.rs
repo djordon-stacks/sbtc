@@ -44,6 +44,10 @@ pub enum Payload {
     BitcoinSignatureResponse(BitcoinSignatureResponse),
     /// A signer's readiness to rotate to a key set.
     RotationReadiness(RotationReadiness),
+    /// A signer's custody keys for the next signers' UTXO.
+    CustodyKeyAnnouncement(CustodyKeyAnnouncement),
+    /// A signer's ECDSA signature by one of its custody keys.
+    CustodySignatureResponse(CustodySignatureResponse),
 }
 
 impl std::fmt::Display for Payload {
@@ -78,6 +82,10 @@ impl std::fmt::Display for Payload {
             Self::BitcoinSignatureRequest(_) => write!(f, "BitcoinSignatureRequest(..)"),
             Self::BitcoinSignatureResponse(_) => write!(f, "BitcoinSignatureResponse(..)"),
             Self::RotationReadiness(_) => write!(f, "RotationReadiness(..)"),
+            Self::CustodyKeyAnnouncement(_) => write!(f, "CustodyKeyAnnouncement(..)"),
+            Self::CustodySignatureResponse(_) => {
+                write!(f, "CustodySignatureResponse(..)")
+            }
         }
     }
 }
@@ -149,6 +157,18 @@ impl From<BitcoinSignatureResponse> for Payload {
 impl From<RotationReadiness> for Payload {
     fn from(value: RotationReadiness) -> Self {
         Self::RotationReadiness(value)
+    }
+}
+
+impl From<CustodyKeyAnnouncement> for Payload {
+    fn from(value: CustodyKeyAnnouncement) -> Self {
+        Self::CustodyKeyAnnouncement(value)
+    }
+}
+
+impl From<CustodySignatureResponse> for Payload {
+    fn from(value: CustodySignatureResponse) -> Self {
+        Self::CustodySignatureResponse(value)
     }
 }
 
@@ -229,6 +249,17 @@ impl StacksTransactionSignRequest {
             StacksTx::ContractCall(ContractCall::RotateKeysV1(_)) => "rotate-keys",
             StacksTx::SmartContract(_) => "smart-contract-deployment",
             StacksTx::StxTransfer(_) => "stx-transfer",
+            StacksTx::SettlementContract(_) => "settlement-contract-deployment",
+            StacksTx::ContractCall(ContractCall::InitializeSettlement(_)) => {
+                "initialize-settlement"
+            }
+            StacksTx::ContractCall(ContractCall::UpdateProtocolContract(_)) => {
+                "update-protocol-contract"
+            }
+            StacksTx::ContractCall(ContractCall::Settle(_)) => "settle",
+            StacksTx::ContractCall(ContractCall::RejectExpiredWithdrawal(_)) => {
+                "reject-expired-withdrawal"
+            }
         }
     }
 }
@@ -257,6 +288,9 @@ pub struct BitcoinPreSignRequest {
     ///
     /// This field is deprecated and will be removed in a future release.
     pub last_fees: Option<crate::proto::Fees>,
+    /// The signed announcements whose custody keys lock the next signers'
+    /// UTXO of a hidden-key sweep. Empty for other sweeps.
+    pub announcements: Vec<sbtc::custody::CustodyKeyAnnouncement>,
 }
 
 impl std::fmt::Display for BitcoinPreSignRequest {
@@ -292,6 +326,25 @@ pub struct BitcoinSignatureRequest {
 pub struct BitcoinSignatureResponse {
     /// The sighash that was signed.
     pub sighash: model::SigHash,
+    /// The signature over `sighash`.
+    pub signature: secp256k1::schnorr::Signature,
+}
+
+/// A signer's announcement of its custody keys for the signers' UTXO that
+/// replaces the one at the announced outpoint.
+///
+/// See [`sbtc::custody::CustodyKeyAnnouncement`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustodyKeyAnnouncement(pub sbtc::custody::CustodyKeyAnnouncement);
+
+/// A BIP340 signature over a hidden-key signers' input, made with one of
+/// the sending signer's custody keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CustodySignatureResponse {
+    /// The sighash that was signed.
+    pub sighash: model::SigHash,
+    /// The custody key that signed.
+    pub public_key: PublicKey,
     /// The signature over `sighash`.
     pub signature: secp256k1::schnorr::Signature,
 }
@@ -391,6 +444,8 @@ mod tests {
     #[test_case(PhantomData::<WstsMessage> ; "WstsMessage")]
     #[test_case(PhantomData::<BitcoinPreSignRequest> ; "BitcoinPreSignRequest")]
     #[test_case(PhantomData::<RotationReadiness> ; "RotationReadiness")]
+    #[test_case(PhantomData::<CustodyKeyAnnouncement> ; "CustodyKeyAnnouncement")]
+    #[test_case(PhantomData::<CustodySignatureResponse> ; "CustodySignatureResponse")]
     fn signer_messages_should_be_signable_with_type<P>(_: PhantomData<P>)
     where
         P: fake::Dummy<fake::Faker> + Into<Payload>,
@@ -411,6 +466,8 @@ mod tests {
     #[test_case(PhantomData::<WstsMessage> ; "WstsMessage")]
     #[test_case(PhantomData::<BitcoinPreSignRequest> ; "BitcoinPreSignRequest")]
     #[test_case(PhantomData::<RotationReadiness> ; "RotationReadiness")]
+    #[test_case(PhantomData::<CustodyKeyAnnouncement> ; "CustodyKeyAnnouncement")]
+    #[test_case(PhantomData::<CustodySignatureResponse> ; "CustodySignatureResponse")]
     fn signer_messages_should_be_encodable_with_type<P>(_: PhantomData<P>)
     where
         P: fake::Dummy<fake::Faker> + Into<Payload>,

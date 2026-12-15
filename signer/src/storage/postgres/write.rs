@@ -1124,6 +1124,23 @@ impl PgWrite {
 }
 
 impl DbWrite for PgStore {
+    async fn write_custody_key_set(
+        &self,
+        key_set: &sbtc::custody::CustodyKeySet,
+    ) -> Result<(), Error> {
+        PgWrite::write_custody_key_set(self.get_connection().await?.as_mut(), key_set).await
+    }
+
+    async fn write_custody_key(&self, key: &model::CustodyKey) -> Result<(), Error> {
+        PgWrite::write_custody_key(self.get_connection().await?.as_mut(), key).await
+    }
+
+    async fn write_sweep_settlement(
+        &self,
+        settlement: &model::SweepSettlement,
+    ) -> Result<(), Error> {
+        PgWrite::write_sweep_settlement(self.get_connection().await?.as_mut(), settlement).await
+    }
     async fn write_signer_key_set(&self, key_set: &model::SignerKeySet) -> Result<(), Error> {
         PgWrite::write_signer_key_set(self.get_connection().await?.as_mut(), key_set).await
     }
@@ -1295,6 +1312,23 @@ impl DbWrite for PgStore {
 }
 
 impl DbWrite for PgTransaction<'_> {
+    async fn write_custody_key_set(
+        &self,
+        key_set: &sbtc::custody::CustodyKeySet,
+    ) -> Result<(), Error> {
+        PgWrite::write_custody_key_set(self.tx.lock().await.as_mut(), key_set).await
+    }
+
+    async fn write_custody_key(&self, key: &model::CustodyKey) -> Result<(), Error> {
+        PgWrite::write_custody_key(self.tx.lock().await.as_mut(), key).await
+    }
+
+    async fn write_sweep_settlement(
+        &self,
+        settlement: &model::SweepSettlement,
+    ) -> Result<(), Error> {
+        PgWrite::write_sweep_settlement(self.tx.lock().await.as_mut(), settlement).await
+    }
     async fn write_signer_key_set(&self, key_set: &model::SignerKeySet) -> Result<(), Error> {
         let mut tx = self.tx.lock().await;
         PgWrite::write_signer_key_set(tx.as_mut(), key_set).await

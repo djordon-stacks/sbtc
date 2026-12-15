@@ -43,6 +43,7 @@ use crate::config::Settings;
 use crate::error::Error;
 use crate::keys::PublicKey;
 use crate::metrics::Metrics;
+use crate::stacks::settlement::SettlementUtxo;
 use crate::storage::DbRead as _;
 use crate::storage::DbWrite as _;
 use crate::storage::Transactable;
@@ -57,6 +58,7 @@ use crate::storage::model::StacksBlockHeight;
 use crate::storage::model::StacksTxId;
 use crate::storage::model::ToLittleEndianOrder as _;
 use crate::util::ApiFallbackClient;
+use sbtc::settlement::ProtocolRole;
 
 use super::contracts::AsTxPayload;
 use super::contracts::SmartContract;
@@ -325,6 +327,30 @@ pub trait StacksInteract: Send + Sync {
         &self,
         sender: &StacksAddress,
     ) -> impl Future<Output = Result<Amount, Error>> + Send;
+
+    /// Get the signers' UTXO stored in the `sbtc-settlement` contract
+    /// deployed by `deployer`, `None` before `initialize` or before the
+    /// contract is deployed.
+    fn get_settlement_signers_utxo(
+        &self,
+        deployer: &StacksAddress,
+    ) -> impl Future<Output = Result<Option<SettlementUtxo>, Error>> + Send;
+
+    /// Get the expiry height of the `sbtc-settlement` contract deployed by
+    /// `deployer`: a withdrawal request whose deadline is at or before it
+    /// can be rejected. `None` before `initialize` or before the contract
+    /// is deployed.
+    fn get_settlement_expiry_height(
+        &self,
+        deployer: &StacksAddress,
+    ) -> impl Future<Output = Result<Option<BitcoinBlockHeight>, Error>> + Send;
+
+    /// Get the contract that holds `role` in the `sbtc-registry`.
+    fn get_active_protocol(
+        &self,
+        deployer: &StacksAddress,
+        role: ProtocolRole,
+    ) -> impl Future<Output = Result<Option<PrincipalData>, Error>> + Send;
 }
 
 /// A slimmed down [`NakamotoBlockHeader`].
@@ -1622,6 +1648,87 @@ impl StacksInteract for StacksClient {
         self.get_contract_source(address, contract_name).await
     }
 
+    async fn get_settlement_signers_utxo(
+        &self,
+        deployer: &StacksAddress,
+    ) -> Result<Option<SettlementUtxo>, Error> {
+        let result = self
+            .call_read(
+                deployer,
+                SmartContract::SbtcSettlement,
+                ClarityName("get-signers-utxo"),
+                deployer,
+                &[],
+            )
+            .await;
+        match result {
+            Ok(value) => SettlementUtxo::from_clarity_value(value),
+            // The contract is not deployed yet.
+            Err(Error::StacksNodeResponse(error))
+                if error.status() == Some(reqwest::StatusCode::NOT_FOUND) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn get_settlement_expiry_height(
+        &self,
+        deployer: &StacksAddress,
+    ) -> Result<Option<BitcoinBlockHeight>, Error> {
+        let result = self
+            .call_read(
+                deployer,
+                SmartContract::SbtcSettlement,
+                ClarityName("get-expiry-height"),
+                deployer,
+                &[],
+            )
+            .await;
+        let value = match result {
+            Ok(value) => value,
+            // The contract is not deployed yet.
+            Err(Error::StacksNodeResponse(error))
+                if error.status() == Some(reqwest::StatusCode::NOT_FOUND) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let invalid = || Error::InvalidSettlementExpiryHeight(Box::new(value.clone()));
+        let Some(height) = value.clone().expect_optional().map_err(|_| invalid())? else {
+            return Ok(None);
+        };
+        let height = height.expect_u128().map_err(|_| invalid())?;
+        let height = u64::try_from(height).map_err(|_| invalid())?;
+        Ok(Some(height.into()))
+    }
+
+    async fn get_active_protocol(
+        &self,
+        deployer: &StacksAddress,
+        role: ProtocolRole,
+    ) -> Result<Option<PrincipalData>, Error> {
+        let role_byte = Value::Sequence(SequenceData::Buffer(BuffData {
+            data: vec![role.to_byte()],
+        }));
+        let result = self
+            .call_read(
+                deployer,
+                SmartContract::SbtcRegistry,
+                ClarityName("get-active-protocol"),
+                deployer,
+                &[role_byte],
+            )
+            .await?;
+        let invalid = || Error::InvalidActiveProtocolResponse(role, Box::new(result.clone()));
+        match result.clone().expect_optional().map_err(|_| invalid())? {
+            Some(value) => value.expect_principal().map(Some).map_err(|_| invalid()),
+            None => Ok(None),
+        }
+    }
+
     async fn get_sbtc_total_supply(&self, deployer: &StacksAddress) -> Result<Amount, Error> {
         let result = self
             .call_read(
@@ -1778,6 +1885,31 @@ impl StacksInteract for ApiFallbackClient<StacksClient> {
 
     async fn get_sbtc_total_supply(&self, deployer: &StacksAddress) -> Result<Amount, Error> {
         self.exec(|client, _| client.get_sbtc_total_supply(deployer))
+            .await
+    }
+
+    async fn get_settlement_signers_utxo(
+        &self,
+        deployer: &StacksAddress,
+    ) -> Result<Option<SettlementUtxo>, Error> {
+        self.exec(|client, _| client.get_settlement_signers_utxo(deployer))
+            .await
+    }
+
+    async fn get_settlement_expiry_height(
+        &self,
+        deployer: &StacksAddress,
+    ) -> Result<Option<BitcoinBlockHeight>, Error> {
+        self.exec(|client, _| client.get_settlement_expiry_height(deployer))
+            .await
+    }
+
+    async fn get_active_protocol(
+        &self,
+        deployer: &StacksAddress,
+        role: ProtocolRole,
+    ) -> Result<Option<PrincipalData>, Error> {
+        self.exec(|client, _| client.get_active_protocol(deployer, role))
             .await
     }
 }

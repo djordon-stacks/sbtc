@@ -5,6 +5,11 @@ authors = []
 telemetry = false
 cache_dir = './.cache'
 requirements = []
+[contracts.sbtc-bitcoin]
+path = 'contracts/sbtc-bitcoin.clar'
+clarity_version = 6
+epoch = 4.0
+
 [contracts.sbtc-bootstrap-signers]
 path = 'contracts/sbtc-bootstrap-signers.clar'
 clarity_version = 3
@@ -24,6 +29,21 @@ epoch = 3.0
 path = 'contracts/sbtc-registry.clar'
 clarity_version = 3
 epoch = 3.0
+
+[contracts.sbtc-settlement]
+path = 'contracts/sbtc-settlement.clar'
+clarity_version = 6
+epoch = 4.0
+
+[contracts.sbtc-settlement-deposit]
+path = 'contracts/sbtc-settlement-deposit.clar'
+clarity_version = 6
+epoch = 4.0
+
+[contracts.sbtc-settlement-withdrawal]
+path = 'contracts/sbtc-settlement-withdrawal.clar'
+clarity_version = 6
+epoch = 4.0
 
 [contracts.sbtc-token]
 path = 'contracts/sbtc-token.clar'

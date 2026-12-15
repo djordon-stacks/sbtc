@@ -30,7 +30,80 @@ message StacksTransactionSignRequest {
     SmartContract smart_contract = 9;
     // An STX transfer from a previous signer principal
     StxTransfer stx_transfer = 10;
+    // A settlement contract deployment
+    SettlementContractDeploy settlement_contract = 11;
+    // The `initialize` contract call of sbtc-settlement
+    InitializeSettlement initialize_settlement = 12;
+    // The `update-protocol-contract-wrapper` contract call
+    UpdateProtocolContract update_protocol_contract = 13;
+    // The `settle` contract call of sbtc-settlement
+    SettleSweep settle = 14;
+    // The `reject` contract call of sbtc-settlement
+    RejectExpiredWithdrawal reject_expired_withdrawal = 15;
   }
+}
+
+// The `settle` contract call of sbtc-settlement for a confirmed sweep.
+message SettleSweep {
+  // The 80-byte header of the block that confirmed the sweep.
+  bytes header = 1;
+  // The sweep's position in the block.
+  uint32 tx_index = 2;
+  // The number of transactions in the block.
+  uint32 tx_count = 3;
+  // The merkle branch from the sweep's txid to the header's merkle root,
+  // leaf to root.
+  repeated crypto.Uint256 hashes = 4;
+  // The height of the block.
+  uint64 height = 5;
+  // The sweep, serialized without witness data.
+  bytes tx = 6;
+  // The Clarity consensus serialization of the sweep's settlement data.
+  bytes settlement = 7;
+  // The address that deployed sbtc-settlement.
+  stacks.StacksAddress deployer = 8;
+}
+
+// The `reject` contract call of sbtc-settlement for an expired withdrawal
+// request.
+message RejectExpiredWithdrawal {
+  // The withdrawal request's ID.
+  uint64 request_id = 1;
+  // The address that deployed sbtc-settlement.
+  stacks.StacksAddress deployer = 2;
+}
+
+// A deployment of a settlement contract from the signers' wallet.
+message SettlementContractDeploy {
+  // The contract to deploy.
+  SmartContract contract = 1;
+  // The address that deployed the original sBTC contracts.
+  stacks.StacksAddress sbtc_deployer = 2;
+  // The address deploying the contract.
+  stacks.StacksAddress deployer = 3;
+}
+
+// The `initialize` contract call of sbtc-settlement.
+message InitializeSettlement {
+  // The signers' UTXO that the first hidden-key sweep spends.
+  bitcoin.OutPoint outpoint = 1;
+  // The height of the bitcoin block that confirmed it.
+  uint64 height = 2;
+  // The address that deployed sbtc-settlement.
+  stacks.StacksAddress deployer = 3;
+  // The amount of the signers' UTXO, in sats.
+  uint64 amount = 4;
+}
+
+// The `update-protocol-contract-wrapper` contract call of
+// sbtc-bootstrap-signers that moves a role to a settlement contract.
+message UpdateProtocolContract {
+  // The role: 0 for governance, 1 for deposit and 2 for withdrawal.
+  uint32 role = 1;
+  // The contract that takes the role.
+  stacks.StacksPrincipal contract = 2;
+  // The address that deployed the original sBTC contracts.
+  stacks.StacksAddress deployer = 3;
 }
 
 // An STX transfer from a previous signer principal to the current one.
@@ -60,6 +133,14 @@ enum SmartContract {
   // The sbtc-bootstrap-signers contract. Can be deployed after the
   // sbtc-token contract.
   SMART_CONTRACT_SBTC_BOOTSTRAP = 5;
+  // The sbtc-bitcoin contract, for parsing and verifying Bitcoin data.
+  SMART_CONTRACT_SBTC_BITCOIN = 6;
+  // The sbtc-settlement-deposit contract.
+  SMART_CONTRACT_SBTC_SETTLEMENT_DEPOSIT = 7;
+  // The sbtc-settlement-withdrawal contract.
+  SMART_CONTRACT_SBTC_SETTLEMENT_WITHDRAWAL = 8;
+  // The sbtc-settlement contract.
+  SMART_CONTRACT_SBTC_SETTLEMENT = 9;
 }
 
 // For making a `complete-deposit` contract call in the sbtc-deposit

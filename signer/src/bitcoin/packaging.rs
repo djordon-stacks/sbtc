@@ -144,6 +144,8 @@ const PACKAGE_MAX_VSIZE: u64 = ((MAX_MEMPOOL_PACKAGE_SIZE as f64
 ///   bag
 /// - `signer_utxo_signers`: The signers that can sign for the signers'
 ///   UTXO, which the first bag spends
+/// - `max_op_return_size`: The bytes of `OP_RETURN` data each sweep has
+///   for encoded withdrawal IDs, which depends on its `OP_RETURN` version
 ///
 /// ## Notes
 /// - Items that exceed constraints individually are silently ignored
@@ -156,6 +158,7 @@ pub fn compute_optimal_packages<I, T>(
     max_votes_against: u32,
     max_needs_signature: u16,
     signer_utxo_signers: InputSigners,
+    max_op_return_size: usize,
 ) -> impl Iterator<Item = Vec<T>>
 where
     I: IntoIterator<Item = T>,
@@ -164,7 +167,9 @@ where
     // Now we just add each item into a bag, and return the
     // collection of bags afterward.
     // Create config and packager
-    let config = PackagerConfig::new(max_votes_against, max_needs_signature, signer_utxo_signers);
+    let mut config =
+        PackagerConfig::new(max_votes_against, max_needs_signature, signer_utxo_signers);
+    config.max_op_return_size = max_op_return_size;
     let mut packager = BestFitPackager::new(config);
 
     for item in items {
@@ -969,6 +974,7 @@ mod tests {
             case.max_votes_against,
             case.max_needs_signature,
             InputSigners::unconstrained(),
+            OP_RETURN_AVAILABLE_SIZE,
         );
         let collection = ans.collect::<Vec<_>>();
         let iter = collection
@@ -1019,6 +1025,7 @@ mod tests {
             max_votes_against,
             max_needs_signature,
             InputSigners::unconstrained(),
+            OP_RETURN_AVAILABLE_SIZE,
         )
         .collect::<Vec<_>>();
 
@@ -1029,6 +1036,7 @@ mod tests {
             max_votes_against,
             max_needs_signature,
             InputSigners::unconstrained(),
+            OP_RETURN_AVAILABLE_SIZE,
         )
         .collect::<Vec<_>>();
 
@@ -1385,8 +1393,14 @@ mod tests {
         items.push(RequestItem::with_vote(1).wid(3000)); // Different vote pattern
         items.push(RequestItem::no_votes().wid(10000)); // Large ID
 
-        let bags = compute_optimal_packages(items, 1, 5, InputSigners::unconstrained())
-            .collect::<Vec<_>>();
+        let bags = compute_optimal_packages(
+            items,
+            1,
+            5,
+            InputSigners::unconstrained(),
+            OP_RETURN_AVAILABLE_SIZE,
+        )
+        .collect::<Vec<_>>();
 
         // Verify multiple bags were created due to both vote and withdrawal ID constraints
         assert!(bags.len() > 1);
@@ -1562,6 +1576,7 @@ mod tests {
             request_package: Vec::new(),
             fee_rate: 0.0,
             last_fees: None,
+            announcements: Vec::new(),
         });
 
         // With a large PSR (~MAX_PRESIGN_REQUEST_SIZE bytes) the length
@@ -1583,6 +1598,7 @@ mod tests {
             }],
             fee_rate: 25.0,
             last_fees: Some(proto::Fees { total: u64::MAX, rate: 25.0 }),
+            announcements: Vec::new(),
         };
         let large_overhead = measure_overhead(large_presign_request);
 
@@ -1705,6 +1721,7 @@ mod tests {
             request_package,
             fee_rate: 0.0,
             last_fees: None,
+            announcements: Vec::new(),
         };
 
         let proto_presign = crate::proto::BitcoinPreSignRequest::from(presign.clone());

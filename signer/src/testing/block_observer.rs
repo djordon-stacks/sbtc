@@ -244,8 +244,27 @@ impl BitcoinInteract for TestHarness {
         }))
     }
 
-    async fn get_tx(&self, txid: &bitcoin::Txid) -> Result<Option<GetTxResponse>, Error> {
+    async fn get_tx(
+        &self,
+        txid: &bitcoin::Txid,
+        _: &BlockHash,
+    ) -> Result<Option<bitcoin::Transaction>, Error> {
+        Ok(self.deposits.get(txid).map(|(resp, _)| resp.tx.clone()))
+    }
+
+    async fn get_tx_with_index(
+        &self,
+        txid: &bitcoin::Txid,
+    ) -> Result<Option<GetTxResponse>, Error> {
         Ok(self.deposits.get(txid).cloned().map(|(resp, _)| resp))
+    }
+
+    async fn get_tx_out_proof(
+        &self,
+        _: &bitcoin::Txid,
+        _: &BlockHash,
+    ) -> Result<Option<bitcoin::MerkleBlock>, Error> {
+        Ok(None)
     }
 
     async fn get_block_header(
@@ -532,6 +551,28 @@ impl StacksInteract for TestHarness {
 
     async fn get_sbtc_total_supply(&self, _: &StacksAddress) -> Result<Amount, Error> {
         Ok(Amount::from_sat(u64::MAX))
+    }
+
+    async fn get_settlement_signers_utxo(
+        &self,
+        _: &StacksAddress,
+    ) -> Result<Option<crate::stacks::settlement::SettlementUtxo>, Error> {
+        Ok(None)
+    }
+
+    async fn get_settlement_expiry_height(
+        &self,
+        _: &StacksAddress,
+    ) -> Result<Option<BitcoinBlockHeight>, Error> {
+        Ok(None)
+    }
+
+    async fn get_active_protocol(
+        &self,
+        _: &StacksAddress,
+        _: sbtc::settlement::ProtocolRole,
+    ) -> Result<Option<clarity::vm::types::PrincipalData>, Error> {
+        Ok(None)
     }
 }
 

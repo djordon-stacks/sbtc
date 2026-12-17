@@ -3,9 +3,8 @@
 ;; Holds the withdrawal role. Users start withdrawals here, as they do in
 ;; sbtc-withdrawal, but with a minimum amount that depends on the
 ;; recipient's output type and a minimum max fee that follows recent
-;; sweep fees. Only the registry's active governance contract, which is
-;; sbtc-settlement once the signers hand off their roles, can settle a
-;; sweep's withdrawals or reject a request.
+;; sweep fees. Only sbtc-settlement can settle a sweep's withdrawals or
+;; reject a request.
 ;;
 ;; The contract keeps its pending requests in a list ordered by request
 ;; ID, which is also the order of their burn heights, so that settling a
@@ -25,7 +24,7 @@
 (define-constant ERR_DUST_LIMIT (err u502))
 ;; The request id was invalid / returned 'none'
 (define-constant ERR_INVALID_REQUEST (err u503))
-;; The caller is not the active governance contract
+;; The caller is not sbtc-settlement
 (define-constant ERR_INVALID_CALLER (err u504))
 ;; The withdrawal request was already processed
 (define-constant ERR_ALREADY_PROCESSED (err u505))
@@ -37,7 +36,7 @@
 (define-constant ERR_WITHDRAWAL_AMOUNT (err u511))
 ;; The sweep did not confirm after the request was made
 (define-constant ERR_WITHDRAWAL_NOT_AFTER_REQUEST (err u512))
-;; The withdrawal request has not reached its deadline
+;; The withdrawal request has not passed its deadline
 (define-constant ERR_NOT_EXPIRED (err u514))
 
 ;; Maximum value of an address version as a uint
@@ -50,10 +49,9 @@
 ;; The fee each recent sweep fee starts at
 (define-constant INITIAL_SWEEP_FEE u1000)
 ;; protocol contract types
-(define-constant GOVERNANCE_ROLE 0x00)
 (define-constant WITHDRAW_ROLE 0x02)
 ;; A withdrawal request's deadline is its burn height plus this many
-;; blocks.
+;; blocks: the last root height of a package that can pay it.
 (define-constant WITHDRAWAL_DEADLINE_BLOCKS u24)
 
 ;; One entry for each expired withdrawal request that settling a sweep
@@ -245,10 +243,10 @@
 ;;
 ;; This accepts each pending request that the sweep pays, charging it
 ;; `sweep-fee` capped at its max fee, and skips the others. A payment
-;; alone accepts a request: the signers only pay requests before their
-;; deadline, and refusing a paid request would refund it later. Then it
+;; alone accepts a request: the signers only pay requests in packages
+;; rooted at or before their deadline, and refusing a paid request would refund it later. Then it
 ;; rejects, oldest first, up to `(len REJECT_STEPS)` requests in the
-;; pending list whose deadline is at or before `expiry-height`, and
+;; pending list whose deadline is before `expiry-height`, and
 ;; records `sweep-fee`.
 ;;
 ;; Returns each request's result, `(ok fee)` or the error that made it
@@ -290,9 +288,9 @@
 	)
 )
 
-;; Reject a withdrawal request whose deadline is at or before
-;; `expiry-height`, the height that no later sweep can pay a request
-;; from, as `sbtc-settlement` computes it.
+;; Reject a withdrawal request whose deadline is before `expiry-height`,
+;; the height that no later sweep can pay a request from, as
+;; `sbtc-settlement` computes it.
 ;;
 ;; Unlocks the requester's locked `amount + max-fee` and records the
 ;; rejection in the registry.
@@ -303,7 +301,7 @@
 			(
 				(request (try! (get-pending request-id)))
 			)
-			(asserts! (>= expiry-height (get-withdrawal-deadline (get block-height request))) ERR_NOT_EXPIRED)
+			(asserts! (> expiry-height (get-withdrawal-deadline (get block-height request))) ERR_NOT_EXPIRED)
 			(try! (unlock-and-reject request-id (get amount request) (get max-fee request) (get sender request)))
 			(match (get links request) links (unlink request-id links) true)
 			(ok true)
@@ -343,8 +341,10 @@
 	)
 )
 
-;; The burn height at and after which a request made at `request-height`
-;; has expired.
+;; The deadline of a request made at `request-height`: the last root
+;; height of a package that can pay it. Signers pay a request only while
+;; the chain tip is at or before its deadline, and a package's root is at
+;; or before the tip it was built at.
 (define-read-only (get-withdrawal-deadline (request-height uint))
 	(+ request-height WITHDRAWAL_DEADLINE_BLOCKS)
 )
@@ -481,15 +481,18 @@
 		(
 			(result (accept-withdrawal request-id context))
 		)
-		;; At most one result and one refund per request, so both lists fit.
+		;; A fold step cannot return an error, and neither append can fail:
+		;; each request adds at most one entry to lists that fit them all.
 		(merge context {
 			index: (+ (get index context) u1),
+			;; #[allow(panic)]
 			results: (unwrap-panic (as-max-len?
 				(append (get results context) (match result accepted (ok (get fee accepted)) error (err error)))
 				u100)),
 			refunds: (match result
 				accepted
 				(if (> (get amount (get refund accepted)) u0)
+					;; #[allow(panic)]
 					(unwrap-panic (as-max-len? (append (get refunds context) (get refund accepted)) u100))
 					(get refunds context))
 				error
@@ -535,12 +538,14 @@
 		(asserts! (is-eq (get value output) amount) ERR_WITHDRAWAL_AMOUNT)
 		(asserts! (> burn-height request-height) ERR_WITHDRAWAL_NOT_AFTER_REQUEST)
 		;; This fails, writing nothing, only when this contract does not
-		;; hold the withdrawal role. Once it succeeds, the registry call
-		;; and the refund cannot fail.
+		;; hold the withdrawal role, which sbtc-settlement checked.
 		(try! (contract-call? .sbtc-token protocol-burn-locked (+ amount max-fee) sender WITHDRAW_ROLE))
-		;; No signer bitmap: the sweep itself is the authorization. The caller
-		;; skips failed requests, so an error here would keep the burn; a panic
-		;; aborts the transaction instead.
+		;; No signer bitmap: the sweep itself is the authorization. The
+		;; registry only checks the role, which the burn showed this
+		;; contract holds, so this cannot fail. If it did, an error would
+		;; skip the request but keep the burn, so it panics instead, which
+		;; aborts the whole transaction.
+		;; #[allow(panic)]
 		(unwrap-panic (contract-call? .sbtc-registry complete-withdrawal-accept
 			request-id sweep-txid output-index u0 fee burn-hash burn-height sweep-txid))
 		(map-set withdrawal-fees request-id fee)
@@ -563,7 +568,7 @@
 )
 
 ;; Reject, oldest first, up to `(len REJECT_STEPS)` requests in the
-;; pending list whose deadline is at or before `height`, and return the
+;; pending list whose deadline is before `height`, and return the
 ;; result of each rejection it tried.
 ;;
 ;; Requests are pending in the order of their burn heights, so the first
@@ -594,7 +599,7 @@
 )
 
 (define-private (reject-expired-step
-		(step bool)
+		(step_ bool)
 		(context {
 			height: uint,
 			next: (optional uint),
@@ -609,11 +614,13 @@
 		;; rather than aborting the settlement.
 		(match (map-get? pending-requests request-id)
 			request
-			(if (>= (get height context) (get-withdrawal-deadline (get block-height request)))
+			(if (> (get height context) (get-withdrawal-deadline (get block-height request)))
 				(let
 					(
 						(result (unlock-and-reject request-id (get amount request) (get max-fee request) (get sender request)))
-						;; At most one result per step, so the list fits.
+						;; A fold step cannot return an error, and the append
+						;; cannot fail: each step adds at most one result.
+						;; #[allow(panic)]
 						(results (unwrap-panic (as-max-len?
 							(append (get results context) { request-id: request-id, result: result })
 							u50)))
@@ -641,10 +648,12 @@
 (define-private (unlock-and-reject (request-id uint) (amount uint) (max-fee uint) (sender principal))
 	(begin
 		;; This fails, writing nothing, only when this contract does not
-		;; hold the withdrawal role. Once it succeeds, the registry call
-		;; cannot fail. The caller skips failed rejections, so an error there
-		;; would keep the unlock; a panic aborts the transaction instead.
+		;; hold the withdrawal role, which sbtc-settlement checked.
 		(try! (contract-call? .sbtc-token protocol-unlock (+ amount max-fee) sender WITHDRAW_ROLE))
+		;; The registry only checks the role, which the unlock showed this
+		;; contract holds, so this cannot fail. If it did, an error would
+		;; skip the rejection but keep the unlock, so it panics instead.
+		;; #[allow(panic)]
 		(unwrap-panic (contract-call? .sbtc-registry complete-withdrawal-reject request-id u0))
 		(ok true)
 	)
@@ -789,10 +798,7 @@
 	})
 )
 
-;; Check that contract-caller is the registry's active governance contract.
+;; Check that contract-caller is sbtc-settlement.
 (define-private (check-caller)
-	(ok (asserts! (is-eq
-		(some contract-caller)
-		(contract-call? .sbtc-registry get-active-protocol GOVERNANCE_ROLE)
-	) ERR_INVALID_CALLER))
+	(ok (asserts! (is-eq contract-caller .sbtc-settlement) ERR_INVALID_CALLER))
 )

@@ -118,9 +118,9 @@ pub mod stacks_transaction_sign_request {
         /// A settlement contract deployment
         #[prost(message, tag = "11")]
         SettlementContract(super::SettlementContractDeploy),
-        /// The `initialize` contract call of sbtc-settlement
+        /// The `set-signers-utxo` contract call of sbtc-settlement
         #[prost(message, tag = "12")]
-        InitializeSettlement(super::InitializeSettlement),
+        SetSignersUtxo(super::SetSignersUtxo),
         /// The `update-protocol-contract-wrapper` contract call
         #[prost(message, tag = "13")]
         UpdateProtocolContract(super::UpdateProtocolContract),
@@ -185,9 +185,9 @@ pub struct SettlementContractDeploy {
     #[prost(message, optional, tag = "3")]
     pub deployer: ::core::option::Option<super::super::StacksAddress>,
 }
-/// The `initialize` contract call of sbtc-settlement.
+/// The `set-signers-utxo` contract call of sbtc-settlement.
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct InitializeSettlement {
+pub struct SetSignersUtxo {
     /// The signers' UTXO that the first hidden-key sweep spends.
     #[prost(message, optional, tag = "1")]
     pub outpoint: ::core::option::Option<super::super::super::bitcoin::OutPoint>,

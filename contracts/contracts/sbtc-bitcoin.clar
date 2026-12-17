@@ -69,20 +69,16 @@
 	(fold reverse-buff32-iter input 0x)
 )
 
-;; It folds over at most 32 bytes, so the result fits.
+;; A fold step cannot return an error, and the result cannot exceed 32
+;; bytes: `reverse-buff32` folds over at most 32.
 (define-private (reverse-buff32-iter (byte (buff 1)) (reversed (buff 32)))
+	;; #[allow(panic)]
 	(unwrap-panic (as-max-len? (concat byte reversed) u32))
 )
 
 ;; Bitcoin's hash function: SHA-256 applied twice.
 (define-read-only (double-sha256 (data (buff 32768)))
 	(sha256 (sha256 data))
-)
-
-;; The txid of a transaction in its non-witness serialization, in the
-;; displayed order.
-(define-read-only (get-txid (tx (buff 32768)))
-	(reverse-buff32 (double-sha256 tx))
 )
 
 ;; Headers
@@ -267,7 +263,7 @@
 )
 
 (define-private (parse-input
-		(index uint)
+		(index_ uint)
 		(state (response {
 			tx: (buff 32768),
 			cursor: uint,
@@ -301,7 +297,7 @@
 )
 
 (define-private (parse-output
-		(index uint)
+		(index_ uint)
 		(state (response {
 			tx: (buff 32768),
 			cursor: uint,

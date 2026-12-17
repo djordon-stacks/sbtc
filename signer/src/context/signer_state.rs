@@ -46,7 +46,7 @@ pub struct SignerState {
     // Each signer's latest verified custody key announcement. Only
     // members of the signer set have an entry.
     custody_announcements: RwLock<HashMap<PublicKey, sbtc::custody::CustodyKeyAnnouncement>>,
-    // The state of sbtc-settlement, once it is initialized. Sweeps are
+    // The state of sbtc-settlement, once it has a signers' UTXO. Sweeps are
     // hidden-key sweeps settled through it from then on.
     settlement_state: RwLock<Option<SettlementState>>,
 }
@@ -102,14 +102,14 @@ impl SignerState {
             .collect()
     }
 
-    /// Return whether `sbtc-settlement` is initialized, which makes
+    /// Return whether `sbtc-settlement` has a signers' UTXO, which makes
     /// sweeps hidden-key sweeps.
     pub fn settlement_active(&self) -> bool {
         self.settlement_state().is_some()
     }
 
-    /// Return the state of `sbtc-settlement`, `None` until it is
-    /// initialized.
+    /// Return the state of `sbtc-settlement`, `None` until it has a
+    /// signers' UTXO.
     pub fn settlement_state(&self) -> Option<SettlementState> {
         *self
             .settlement_state

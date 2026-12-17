@@ -54,8 +54,8 @@ use crate::keys::PublicKey;
 use crate::rotation_readiness::num_ready_signers;
 use crate::stacks::api::AccountInfo;
 use crate::stacks::api::SignerSetInfo;
-use crate::stacks::settlement::InitializeSettlement;
 use crate::stacks::settlement::RejectExpiredWithdrawal;
+use crate::stacks::settlement::SetSignersUtxo;
 use crate::stacks::settlement::SettleCall;
 use crate::stacks::settlement::SettlementContractDeploy;
 use crate::stacks::settlement::UpdateProtocolContract;
@@ -421,9 +421,9 @@ pub enum ContractCall {
     /// Call the `rotate-keys-wrapper` function in the
     /// `sbtc-bootstrap-signers` smart contract.
     RotateKeysV1(Box<RotateKeysV1>),
-    /// Call the `initialize` function in the `sbtc-settlement` smart
+    /// Call the `set-signers-utxo` function in the `sbtc-settlement` smart
     /// contract.
-    InitializeSettlement(Box<InitializeSettlement>),
+    SetSignersUtxo(Box<SetSignersUtxo>),
     /// Call the `update-protocol-contract-wrapper` function in the
     /// `sbtc-bootstrap-signers` smart contract.
     UpdateProtocolContract(Box<UpdateProtocolContract>),
@@ -441,7 +441,7 @@ impl AsTxPayload for ContractCall {
             ContractCall::CompleteDepositV1(contract) => contract.tx_payload(),
             ContractCall::RejectWithdrawalV1(contract) => contract.tx_payload(),
             ContractCall::RotateKeysV1(contract) => contract.tx_payload(),
-            ContractCall::InitializeSettlement(contract) => contract.tx_payload(),
+            ContractCall::SetSignersUtxo(contract) => contract.tx_payload(),
             ContractCall::UpdateProtocolContract(contract) => contract.tx_payload(),
             ContractCall::Settle(contract) => contract.tx_payload(),
             ContractCall::RejectExpiredWithdrawal(contract) => contract.tx_payload(),
@@ -461,7 +461,7 @@ impl AsTxPayload for ContractCall {
             ContractCall::RotateKeysV1(contract) => {
                 AsContractCall::post_conditions(contract.deref())
             }
-            ContractCall::InitializeSettlement(contract) => {
+            ContractCall::SetSignersUtxo(contract) => {
                 AsContractCall::post_conditions(contract.deref())
             }
             ContractCall::UpdateProtocolContract(contract) => {
@@ -1777,8 +1777,8 @@ pub enum SmartContract {
     /// The sbtc-settlement-withdrawal contract, which takes the
     /// withdrawal role at the hand-off to hidden-key custody.
     SbtcSettlementWithdrawal,
-    /// The sbtc-settlement contract, which takes the governance role at
-    /// the hand-off to hidden-key custody.
+    /// The sbtc-settlement contract, which settles hidden-key sweeps
+    /// through the two contracts above.
     SbtcSettlement,
 }
 

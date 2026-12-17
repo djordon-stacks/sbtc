@@ -250,9 +250,7 @@ impl StacksTransactionSignRequest {
             StacksTx::SmartContract(_) => "smart-contract-deployment",
             StacksTx::StxTransfer(_) => "stx-transfer",
             StacksTx::SettlementContract(_) => "settlement-contract-deployment",
-            StacksTx::ContractCall(ContractCall::InitializeSettlement(_)) => {
-                "initialize-settlement"
-            }
+            StacksTx::ContractCall(ContractCall::SetSignersUtxo(_)) => "set-signers-utxo",
             StacksTx::ContractCall(ContractCall::UpdateProtocolContract(_)) => {
                 "update-protocol-contract"
             }

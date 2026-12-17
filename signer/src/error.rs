@@ -678,9 +678,9 @@ pub enum Error {
     #[error("unexpected deployer {0} of the original sBTC contracts")]
     UnexpectedSbtcDeployer(StacksAddress),
 
-    /// An `initialize` call was proposed after `sbtc-settlement` was
-    /// initialized.
-    #[error("sbtc-settlement is already initialized")]
+    /// A `set-signers-utxo` call was proposed after `sbtc-settlement` had
+    /// a signers' UTXO.
+    #[error("sbtc-settlement already has a signers' UTXO")]
     SettlementAlreadyInitialized,
 
     /// A `settle` or `reject` call was proposed before this signer read
@@ -688,8 +688,8 @@ pub enum Error {
     #[error("sbtc-settlement is not initialized")]
     SettlementNotInitialized,
 
-    /// An `initialize` call names another signers' UTXO than ours.
-    #[error("initialize names the signers' UTXO {proposed:?}, expected {expected:?}")]
+    /// A `set-signers-utxo` call names another signers' UTXO than ours.
+    #[error("set-signers-utxo names the signers' UTXO {proposed:?}, expected {expected:?}")]
     UnexpectedSettlementUtxo {
         /// The signers' UTXO in the proposed call.
         proposed: Box<SettlementUtxo>,
@@ -697,7 +697,7 @@ pub enum Error {
         expected: Box<SettlementUtxo>,
     },
 
-    /// An `initialize` call was proposed while requests swept before the
+    /// A `set-signers-utxo` call was proposed while requests swept before the
     /// hand-off still need their completion.
     #[error("{deposits} swept deposits and {withdrawals} swept withdrawals are not completed")]
     SweptRequestsNotCompleted {
@@ -721,6 +721,11 @@ pub enum Error {
         /// The contract that would take it.
         contract: PrincipalData,
     },
+
+    /// The role has no settlement contract, since it stays with
+    /// `sbtc-bootstrap-signers`.
+    #[error("the {0:?} role has no settlement contract")]
+    NoSettlementContractForRole(ProtocolRole),
 
     /// A role would move before its turn in the hand-off.
     #[error("the {0:?} role would move out of order")]

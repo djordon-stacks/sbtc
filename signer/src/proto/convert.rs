@@ -71,8 +71,8 @@ use crate::stacks::contracts::RotateKeysV1;
 use crate::stacks::contracts::SmartContract;
 use crate::stacks::contracts::StacksTx;
 use crate::stacks::contracts::StxTransferV1;
-use crate::stacks::settlement::InitializeSettlement;
 use crate::stacks::settlement::RejectExpiredWithdrawal;
+use crate::stacks::settlement::SetSignersUtxo;
 use crate::stacks::settlement::SettleCall;
 use crate::stacks::settlement::SettlementContractDeploy;
 use crate::stacks::settlement::SettlementUtxo;
@@ -597,9 +597,9 @@ impl TryFrom<proto::SettlementContractDeploy> for SettlementContractDeploy {
     }
 }
 
-impl From<InitializeSettlement> for proto::InitializeSettlement {
-    fn from(value: InitializeSettlement) -> Self {
-        proto::InitializeSettlement {
+impl From<SetSignersUtxo> for proto::SetSignersUtxo {
+    fn from(value: SetSignersUtxo) -> Self {
+        proto::SetSignersUtxo {
             outpoint: Some(value.utxo.outpoint.into()),
             height: *value.utxo.height,
             amount: value.utxo.amount,
@@ -608,10 +608,10 @@ impl From<InitializeSettlement> for proto::InitializeSettlement {
     }
 }
 
-impl TryFrom<proto::InitializeSettlement> for InitializeSettlement {
+impl TryFrom<proto::SetSignersUtxo> for SetSignersUtxo {
     type Error = Error;
-    fn try_from(value: proto::InitializeSettlement) -> Result<Self, Self::Error> {
-        Ok(InitializeSettlement {
+    fn try_from(value: proto::SetSignersUtxo) -> Result<Self, Self::Error> {
+        Ok(SetSignersUtxo {
             utxo: SettlementUtxo {
                 outpoint: value.outpoint.required()?.try_into()?,
                 height: value.height.into(),
@@ -731,8 +731,8 @@ impl From<StacksTransactionSignRequest> for proto::StacksTransactionSignRequest 
                 ContractCall::RotateKeysV1(inner) => {
                     proto::stacks_transaction_sign_request::ContractTx::RotateKeys((*inner).into())
                 }
-                ContractCall::InitializeSettlement(inner) => {
-                    proto::stacks_transaction_sign_request::ContractTx::InitializeSettlement(
+                ContractCall::SetSignersUtxo(inner) => {
+                    proto::stacks_transaction_sign_request::ContractTx::SetSignersUtxo(
                         (*inner).into(),
                     )
                 }
@@ -796,9 +796,9 @@ impl TryFrom<proto::StacksTransactionSignRequest> for StacksTransactionSignReque
             proto::ContractTx::SettlementContract(inner) => {
                 StacksTx::SettlementContract(inner.try_into()?)
             }
-            proto::ContractTx::InitializeSettlement(inner) => StacksTx::ContractCall(
-                ContractCall::InitializeSettlement(Box::new(inner.try_into()?)),
-            ),
+            proto::ContractTx::SetSignersUtxo(inner) => {
+                StacksTx::ContractCall(ContractCall::SetSignersUtxo(Box::new(inner.try_into()?)))
+            }
             proto::ContractTx::UpdateProtocolContract(inner) => StacksTx::ContractCall(
                 ContractCall::UpdateProtocolContract(Box::new(inner.try_into()?)),
             ),
@@ -2162,7 +2162,6 @@ mod tests {
         let settlement = sbtc::settlement::SettlementData {
             deposits: Vec::new(),
             withdrawals: vec![7],
-            actions: Default::default(),
         };
         let proof = SettlementProof {
             header: [1; 80],

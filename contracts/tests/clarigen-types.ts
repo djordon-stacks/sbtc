@@ -13,7 +13,7 @@ export const contracts = {
         name: "parse-input",
         access: "private",
         args: [
-          { name: "index", type: "uint128" },
+          { name: "index_", type: "uint128" },
           {
             name: "state",
             type: {
@@ -85,7 +85,7 @@ export const contracts = {
         },
       } as TypedAbiFunction<
         [
-          index: TypedAbiArg<number | bigint, "index">,
+          index_: TypedAbiArg<number | bigint, "index_">,
           state: TypedAbiArg<
             Response<
               {
@@ -121,7 +121,7 @@ export const contracts = {
         name: "parse-output",
         access: "private",
         args: [
-          { name: "index", type: "uint128" },
+          { name: "index_", type: "uint128" },
           {
             name: "state",
             type: {
@@ -186,7 +186,7 @@ export const contracts = {
         },
       } as TypedAbiFunction<
         [
-          index: TypedAbiArg<number | bigint, "index">,
+          index_: TypedAbiArg<number | bigint, "index_">,
           state: TypedAbiArg<
             Response<
               {
@@ -260,12 +260,6 @@ export const contracts = {
         [header: TypedAbiArg<Uint8Array, "header">],
         Response<Uint8Array, bigint>
       >,
-      getTxid: {
-        name: "get-txid",
-        access: "read_only",
-        args: [{ name: "tx", type: { buffer: { length: 32768 } } }],
-        outputs: { type: { buffer: { length: 32 } } },
-      } as TypedAbiFunction<[tx: TypedAbiArg<Uint8Array, "tx">], Uint8Array>,
       parseTx: {
         name: "parse-tx",
         access: "read_only",
@@ -2528,129 +2522,6 @@ export const contracts = {
         ],
         bigint
       >,
-      applyRotation: {
-        name: "apply-rotation",
-        access: "private",
-        args: [
-          {
-            name: "rotation",
-            type: {
-              tuple: [
-                {
-                  name: "new-aggregate-pubkey",
-                  type: { buffer: { length: 33 } },
-                },
-                {
-                  name: "new-keys",
-                  type: {
-                    list: { type: { buffer: { length: 33 } }, length: 128 },
-                  },
-                },
-                { name: "new-signature-threshold", type: "uint128" },
-              ],
-            },
-          },
-        ],
-        outputs: { type: "bool" },
-      } as TypedAbiFunction<
-        [
-          rotation: TypedAbiArg<
-            {
-              newAggregatePubkey: Uint8Array;
-              newKeys: Uint8Array[];
-              newSignatureThreshold: number | bigint;
-            },
-            "rotation"
-          >,
-        ],
-        boolean
-      >,
-      applyTokenActions: {
-        name: "apply-token-actions",
-        access: "private",
-        args: [
-          {
-            name: "actions",
-            type: {
-              tuple: [
-                {
-                  name: "rotate-keys",
-                  type: {
-                    optional: {
-                      tuple: [
-                        {
-                          name: "new-aggregate-pubkey",
-                          type: { buffer: { length: 33 } },
-                        },
-                        {
-                          name: "new-keys",
-                          type: {
-                            list: {
-                              type: { buffer: { length: 33 } },
-                              length: 128,
-                            },
-                          },
-                        },
-                        { name: "new-signature-threshold", type: "uint128" },
-                      ],
-                    },
-                  },
-                },
-                {
-                  name: "set-roles",
-                  type: {
-                    list: {
-                      type: {
-                        tuple: [
-                          { name: "contract", type: "principal" },
-                          { name: "role", type: { buffer: { length: 1 } } },
-                        ],
-                      },
-                      length: 3,
-                    },
-                  },
-                },
-                {
-                  name: "token-name",
-                  type: { optional: { "string-ascii": { length: 32 } } },
-                },
-                {
-                  name: "token-symbol",
-                  type: { optional: { "string-ascii": { length: 10 } } },
-                },
-                {
-                  name: "token-uri",
-                  type: {
-                    optional: { optional: { "string-utf8": { length: 256 } } },
-                  },
-                },
-              ],
-            },
-          },
-        ],
-        outputs: { type: { response: { ok: "bool", error: "uint128" } } },
-      } as TypedAbiFunction<
-        [
-          actions: TypedAbiArg<
-            {
-              rotateKeys: {
-                newAggregatePubkey: Uint8Array;
-                newKeys: Uint8Array[];
-                newSignatureThreshold: number | bigint;
-              } | null;
-              setRoles: {
-                contract: string;
-                role: Uint8Array;
-              }[];
-              tokenName: string | null;
-              tokenSymbol: string | null;
-              tokenUri: string | null | null;
-            },
-            "actions"
-          >,
-        ],
-        Response<boolean, bigint>
-      >,
       expiryHeight: {
         name: "expiry-height",
         access: "private",
@@ -2682,60 +2553,6 @@ export const contracts = {
         ],
         bigint
       >,
-      isGovernanceEntry: {
-        name: "is-governance-entry",
-        access: "private",
-        args: [
-          {
-            name: "entry",
-            type: {
-              tuple: [
-                { name: "contract", type: "principal" },
-                { name: "role", type: { buffer: { length: 1 } } },
-              ],
-            },
-          },
-        ],
-        outputs: { type: "bool" },
-      } as TypedAbiFunction<
-        [
-          entry: TypedAbiArg<
-            {
-              contract: string;
-              role: Uint8Array;
-            },
-            "entry"
-          >,
-        ],
-        boolean
-      >,
-      isNotGovernanceEntry: {
-        name: "is-not-governance-entry",
-        access: "private",
-        args: [
-          {
-            name: "entry",
-            type: {
-              tuple: [
-                { name: "contract", type: "principal" },
-                { name: "role", type: { buffer: { length: 1 } } },
-              ],
-            },
-          },
-        ],
-        outputs: { type: "bool" },
-      } as TypedAbiFunction<
-        [
-          entry: TypedAbiArg<
-            {
-              contract: string;
-              role: Uint8Array;
-            },
-            "entry"
-          >,
-        ],
-        boolean
-      >,
       printDeposit: {
         name: "print-deposit",
         access: "private",
@@ -2752,38 +2569,24 @@ export const contracts = {
             },
           },
           {
-            name: "context",
-            type: {
-              tuple: [
-                { name: "fee", type: "uint128" },
-                { name: "index", type: "uint128" },
-                {
-                  name: "results",
-                  type: {
-                    list: {
-                      type: { response: { ok: "uint128", error: "uint128" } },
-                      length: 50,
-                    },
-                  },
-                },
-              ],
-            },
+            name: "result",
+            type: { response: { ok: "uint128", error: "uint128" } },
           },
+          { name: "index", type: "uint128" },
         ],
         outputs: {
           type: {
             tuple: [
-              { name: "fee", type: "uint128" },
+              { name: "amount", type: "uint128" },
               { name: "index", type: "uint128" },
+              { name: "recipient", type: "principal" },
               {
-                name: "results",
-                type: {
-                  list: {
-                    type: { response: { ok: "uint128", error: "uint128" } },
-                    length: 50,
-                  },
-                },
+                name: "result",
+                type: { response: { ok: "uint128", error: "uint128" } },
               },
+              { name: "topic", type: { "string-ascii": { length: 14 } } },
+              { name: "txid", type: { buffer: { length: 32 } } },
+              { name: "vout-index", type: "uint128" },
             ],
           },
         },
@@ -2798,19 +2601,20 @@ export const contracts = {
             },
             "deposit"
           >,
-          context: TypedAbiArg<
-            {
-              fee: number | bigint;
-              index: number | bigint;
-              results: Response<number | bigint, number | bigint>[];
-            },
-            "context"
+          result: TypedAbiArg<
+            Response<number | bigint, number | bigint>,
+            "result"
           >,
+          index: TypedAbiArg<number | bigint, "index">,
         ],
         {
-          fee: bigint;
+          amount: bigint;
           index: bigint;
-          results: Response<bigint, bigint>[];
+          recipient: string;
+          result: Response<bigint, bigint>;
+          topic: string;
+          txid: Uint8Array;
+          voutIndex: bigint;
         }
       >,
       printReject: {
@@ -2864,53 +2668,38 @@ export const contracts = {
         args: [
           { name: "request-id", type: "uint128" },
           {
-            name: "context",
-            type: {
-              tuple: [
-                { name: "index", type: "uint128" },
-                {
-                  name: "results",
-                  type: {
-                    list: {
-                      type: { response: { ok: "uint128", error: "uint128" } },
-                      length: 100,
-                    },
-                  },
-                },
-              ],
-            },
+            name: "result",
+            type: { response: { ok: "uint128", error: "uint128" } },
           },
+          { name: "index", type: "uint128" },
         ],
         outputs: {
           type: {
             tuple: [
               { name: "index", type: "uint128" },
+              { name: "request-id", type: "uint128" },
               {
-                name: "results",
-                type: {
-                  list: {
-                    type: { response: { ok: "uint128", error: "uint128" } },
-                    length: 100,
-                  },
-                },
+                name: "result",
+                type: { response: { ok: "uint128", error: "uint128" } },
               },
+              { name: "topic", type: { "string-ascii": { length: 17 } } },
             ],
           },
         },
       } as TypedAbiFunction<
         [
           requestId: TypedAbiArg<number | bigint, "requestId">,
-          context: TypedAbiArg<
-            {
-              index: number | bigint;
-              results: Response<number | bigint, number | bigint>[];
-            },
-            "context"
+          result: TypedAbiArg<
+            Response<number | bigint, number | bigint>,
+            "result"
           >,
+          index: TypedAbiArg<number | bigint, "index">,
         ],
         {
           index: bigint;
-          results: Response<bigint, bigint>[];
+          requestId: bigint;
+          result: Response<bigint, bigint>;
+          topic: string;
         }
       >,
       requestFee: {
@@ -2929,33 +2718,6 @@ export const contracts = {
           requestCount: TypedAbiArg<number | bigint, "requestCount">,
         ],
         bigint
-      >,
-      setRole: {
-        name: "set-role",
-        access: "private",
-        args: [
-          {
-            name: "entry",
-            type: {
-              tuple: [
-                { name: "contract", type: "principal" },
-                { name: "role", type: { buffer: { length: 1 } } },
-              ],
-            },
-          },
-        ],
-        outputs: { type: { response: { ok: "bool", error: "uint128" } } },
-      } as TypedAbiFunction<
-        [
-          entry: TypedAbiArg<
-            {
-              contract: string;
-              role: Uint8Array;
-            },
-            "entry"
-          >,
-        ],
-        Response<boolean, bigint>
       >,
       settleVerified: {
         name: "settle-verified",
@@ -2984,72 +2746,6 @@ export const contracts = {
             name: "settlement",
             type: {
               tuple: [
-                {
-                  name: "actions",
-                  type: {
-                    tuple: [
-                      {
-                        name: "rotate-keys",
-                        type: {
-                          optional: {
-                            tuple: [
-                              {
-                                name: "new-aggregate-pubkey",
-                                type: { buffer: { length: 33 } },
-                              },
-                              {
-                                name: "new-keys",
-                                type: {
-                                  list: {
-                                    type: { buffer: { length: 33 } },
-                                    length: 128,
-                                  },
-                                },
-                              },
-                              {
-                                name: "new-signature-threshold",
-                                type: "uint128",
-                              },
-                            ],
-                          },
-                        },
-                      },
-                      {
-                        name: "set-roles",
-                        type: {
-                          list: {
-                            type: {
-                              tuple: [
-                                { name: "contract", type: "principal" },
-                                {
-                                  name: "role",
-                                  type: { buffer: { length: 1 } },
-                                },
-                              ],
-                            },
-                            length: 3,
-                          },
-                        },
-                      },
-                      {
-                        name: "token-name",
-                        type: { optional: { "string-ascii": { length: 32 } } },
-                      },
-                      {
-                        name: "token-symbol",
-                        type: { optional: { "string-ascii": { length: 10 } } },
-                      },
-                      {
-                        name: "token-uri",
-                        type: {
-                          optional: {
-                            optional: { "string-utf8": { length: 256 } },
-                          },
-                        },
-                      },
-                    ],
-                  },
-                },
                 {
                   name: "deposits",
                   type: {
@@ -3091,20 +2787,6 @@ export const contracts = {
           >,
           settlement: TypedAbiArg<
             {
-              actions: {
-                rotateKeys: {
-                  newAggregatePubkey: Uint8Array;
-                  newKeys: Uint8Array[];
-                  newSignatureThreshold: number | bigint;
-                } | null;
-                setRoles: {
-                  contract: string;
-                  role: Uint8Array;
-                }[];
-                tokenName: string | null;
-                tokenSymbol: string | null;
-                tokenUri: string | null | null;
-              };
               deposits: {
                 amount: number | bigint;
                 recipient: string;
@@ -3118,8 +2800,17 @@ export const contracts = {
         ],
         Response<boolean, bigint>
       >,
-      initialize: {
-        name: "initialize",
+      reject: {
+        name: "reject",
+        access: "public",
+        args: [{ name: "request-id", type: "uint128" }],
+        outputs: { type: { response: { ok: "bool", error: "uint128" } } },
+      } as TypedAbiFunction<
+        [requestId: TypedAbiArg<number | bigint, "requestId">],
+        Response<boolean, bigint>
+      >,
+      setSignersUtxo: {
+        name: "set-signers-utxo",
         access: "public",
         args: [
           {
@@ -3149,15 +2840,6 @@ export const contracts = {
         ],
         Response<boolean, bigint>
       >,
-      reject: {
-        name: "reject",
-        access: "public",
-        args: [{ name: "request-id", type: "uint128" }],
-        outputs: { type: { response: { ok: "bool", error: "uint128" } } },
-      } as TypedAbiFunction<
-        [requestId: TypedAbiArg<number | bigint, "requestId">],
-        Response<boolean, bigint>
-      >,
       settle: {
         name: "settle",
         access: "public",
@@ -3184,72 +2866,6 @@ export const contracts = {
             name: "settlement",
             type: {
               tuple: [
-                {
-                  name: "actions",
-                  type: {
-                    tuple: [
-                      {
-                        name: "rotate-keys",
-                        type: {
-                          optional: {
-                            tuple: [
-                              {
-                                name: "new-aggregate-pubkey",
-                                type: { buffer: { length: 33 } },
-                              },
-                              {
-                                name: "new-keys",
-                                type: {
-                                  list: {
-                                    type: { buffer: { length: 33 } },
-                                    length: 128,
-                                  },
-                                },
-                              },
-                              {
-                                name: "new-signature-threshold",
-                                type: "uint128",
-                              },
-                            ],
-                          },
-                        },
-                      },
-                      {
-                        name: "set-roles",
-                        type: {
-                          list: {
-                            type: {
-                              tuple: [
-                                { name: "contract", type: "principal" },
-                                {
-                                  name: "role",
-                                  type: { buffer: { length: 1 } },
-                                },
-                              ],
-                            },
-                            length: 3,
-                          },
-                        },
-                      },
-                      {
-                        name: "token-name",
-                        type: { optional: { "string-ascii": { length: 32 } } },
-                      },
-                      {
-                        name: "token-symbol",
-                        type: { optional: { "string-ascii": { length: 10 } } },
-                      },
-                      {
-                        name: "token-uri",
-                        type: {
-                          optional: {
-                            optional: { "string-utf8": { length: 256 } },
-                          },
-                        },
-                      },
-                    ],
-                  },
-                },
                 {
                   name: "deposits",
                   type: {
@@ -3290,20 +2906,6 @@ export const contracts = {
           >,
           settlement: TypedAbiArg<
             {
-              actions: {
-                rotateKeys: {
-                  newAggregatePubkey: Uint8Array;
-                  newKeys: Uint8Array[];
-                  newSignatureThreshold: number | bigint;
-                } | null;
-                setRoles: {
-                  contract: string;
-                  role: Uint8Array;
-                }[];
-                tokenName: string | null;
-                tokenSymbol: string | null;
-                tokenUri: string | null | null;
-              };
               deposits: {
                 amount: number | bigint;
                 recipient: string;
@@ -3369,8 +2971,8 @@ export const contracts = {
           vout: bigint;
         } | null
       >,
-      isGovernance: {
-        name: "is-governance",
+      isActive: {
+        name: "is-active",
         access: "read_only",
         args: [],
         outputs: { type: "bool" },
@@ -3407,72 +3009,6 @@ export const contracts = {
             type: {
               tuple: [
                 {
-                  name: "actions",
-                  type: {
-                    tuple: [
-                      {
-                        name: "rotate-keys",
-                        type: {
-                          optional: {
-                            tuple: [
-                              {
-                                name: "new-aggregate-pubkey",
-                                type: { buffer: { length: 33 } },
-                              },
-                              {
-                                name: "new-keys",
-                                type: {
-                                  list: {
-                                    type: { buffer: { length: 33 } },
-                                    length: 128,
-                                  },
-                                },
-                              },
-                              {
-                                name: "new-signature-threshold",
-                                type: "uint128",
-                              },
-                            ],
-                          },
-                        },
-                      },
-                      {
-                        name: "set-roles",
-                        type: {
-                          list: {
-                            type: {
-                              tuple: [
-                                { name: "contract", type: "principal" },
-                                {
-                                  name: "role",
-                                  type: { buffer: { length: 1 } },
-                                },
-                              ],
-                            },
-                            length: 3,
-                          },
-                        },
-                      },
-                      {
-                        name: "token-name",
-                        type: { optional: { "string-ascii": { length: 32 } } },
-                      },
-                      {
-                        name: "token-symbol",
-                        type: { optional: { "string-ascii": { length: 10 } } },
-                      },
-                      {
-                        name: "token-uri",
-                        type: {
-                          optional: {
-                            optional: { "string-utf8": { length: 256 } },
-                          },
-                        },
-                      },
-                    ],
-                  },
-                },
-                {
                   name: "deposits",
                   type: {
                     list: {
@@ -3496,25 +3032,11 @@ export const contracts = {
             },
           },
         ],
-        outputs: { type: { buffer: { length: 32 } } },
+        outputs: { type: { optional: { buffer: { length: 32 } } } },
       } as TypedAbiFunction<
         [
           settlement: TypedAbiArg<
             {
-              actions: {
-                rotateKeys: {
-                  newAggregatePubkey: Uint8Array;
-                  newKeys: Uint8Array[];
-                  newSignatureThreshold: number | bigint;
-                } | null;
-                setRoles: {
-                  contract: string;
-                  role: Uint8Array;
-                }[];
-                tokenName: string | null;
-                tokenSymbol: string | null;
-                tokenUri: string | null | null;
-              };
               deposits: {
                 amount: number | bigint;
                 recipient: string;
@@ -3526,7 +3048,7 @@ export const contracts = {
             "settlement"
           >,
         ],
-        Uint8Array
+        Uint8Array | null
       >,
     },
     maps: {},
@@ -3540,16 +3062,15 @@ export const contracts = {
         },
         access: "constant",
       } as TypedAbiVariable<Uint8Array>,
-      ERR_ALREADY_INITIALIZED: {
-        name: "ERR_ALREADY_INITIALIZED",
+      DEPOSIT_ROLE: {
+        name: "DEPOSIT_ROLE",
         type: {
-          response: {
-            ok: "none",
-            error: "uint128",
+          buffer: {
+            length: 1,
           },
         },
         access: "constant",
-      } as TypedAbiVariable<Response<null, bigint>>,
+      } as TypedAbiVariable<Uint8Array>,
       ERR_COMMITMENT: {
         name: "ERR_COMMITMENT",
         type: {
@@ -3570,8 +3091,8 @@ export const contracts = {
         },
         access: "constant",
       } as TypedAbiVariable<Response<null, bigint>>,
-      ERR_NOT_GOVERNANCE: {
-        name: "ERR_NOT_GOVERNANCE",
+      ERR_NOT_ACTIVE: {
+        name: "ERR_NOT_ACTIVE",
         type: {
           response: {
             ok: "none",
@@ -3620,8 +3141,18 @@ export const contracts = {
         },
         access: "constant",
       } as TypedAbiVariable<Response<null, bigint>>,
-      GOVERNANCE_ROLE: {
-        name: "GOVERNANCE_ROLE",
+      INDEXES: {
+        name: "INDEXES",
+        type: {
+          list: {
+            type: "uint128",
+            length: 100,
+          },
+        },
+        access: "constant",
+      } as TypedAbiVariable<bigint[]>,
+      WITHDRAWAL_ROLE: {
+        name: "WITHDRAWAL_ROLE",
         type: {
           buffer: {
             length: 1,
@@ -3691,39 +3222,138 @@ export const contracts = {
     },
     constants: {
       COMMITMENT_VERSION: Uint8Array.from([3]),
-      ERR_ALREADY_INITIALIZED: {
-        isOk: false,
-        value: 701n,
-      },
+      DEPOSIT_ROLE: Uint8Array.from([1]),
       ERR_COMMITMENT: {
-        isOk: false,
-        value: 707n,
-      },
-      ERR_INPUT_COUNT: {
-        isOk: false,
-        value: 705n,
-      },
-      ERR_NOT_GOVERNANCE: {
-        isOk: false,
-        value: 703n,
-      },
-      ERR_NOT_INITIALIZED: {
-        isOk: false,
-        value: 702n,
-      },
-      ERR_OUTPUT_COUNT: {
         isOk: false,
         value: 706n,
       },
-      ERR_SIGNERS_INPUT: {
+      ERR_INPUT_COUNT: {
         isOk: false,
         value: 704n,
+      },
+      ERR_NOT_ACTIVE: {
+        isOk: false,
+        value: 702n,
+      },
+      ERR_NOT_INITIALIZED: {
+        isOk: false,
+        value: 701n,
+      },
+      ERR_OUTPUT_COUNT: {
+        isOk: false,
+        value: 705n,
+      },
+      ERR_SIGNERS_INPUT: {
+        isOk: false,
+        value: 703n,
       },
       ERR_UNAUTHORIZED: {
         isOk: false,
         value: 700n,
       },
-      GOVERNANCE_ROLE: Uint8Array.from([0]),
+      INDEXES: [
+        0n,
+        1n,
+        2n,
+        3n,
+        4n,
+        5n,
+        6n,
+        7n,
+        8n,
+        9n,
+        10n,
+        11n,
+        12n,
+        13n,
+        14n,
+        15n,
+        16n,
+        17n,
+        18n,
+        19n,
+        20n,
+        21n,
+        22n,
+        23n,
+        24n,
+        25n,
+        26n,
+        27n,
+        28n,
+        29n,
+        30n,
+        31n,
+        32n,
+        33n,
+        34n,
+        35n,
+        36n,
+        37n,
+        38n,
+        39n,
+        40n,
+        41n,
+        42n,
+        43n,
+        44n,
+        45n,
+        46n,
+        47n,
+        48n,
+        49n,
+        50n,
+        51n,
+        52n,
+        53n,
+        54n,
+        55n,
+        56n,
+        57n,
+        58n,
+        59n,
+        60n,
+        61n,
+        62n,
+        63n,
+        64n,
+        65n,
+        66n,
+        67n,
+        68n,
+        69n,
+        70n,
+        71n,
+        72n,
+        73n,
+        74n,
+        75n,
+        76n,
+        77n,
+        78n,
+        79n,
+        80n,
+        81n,
+        82n,
+        83n,
+        84n,
+        85n,
+        86n,
+        87n,
+        88n,
+        89n,
+        90n,
+        91n,
+        92n,
+        93n,
+        94n,
+        95n,
+        96n,
+        97n,
+        98n,
+        99n,
+      ],
+      WITHDRAWAL_ROLE: Uint8Array.from([2]),
       lastPackage: {
         count: 1n,
         position: 0n,
@@ -4237,15 +3867,6 @@ export const contracts = {
         },
         access: "constant",
       } as TypedAbiVariable<Response<null, bigint>>,
-      GOVERNANCE_ROLE: {
-        name: "GOVERNANCE_ROLE",
-        type: {
-          buffer: {
-            length: 1,
-          },
-        },
-        access: "constant",
-      } as TypedAbiVariable<Uint8Array>,
     },
     constants: {
       DEPOSIT_ROLE: Uint8Array.from([1]),
@@ -4265,7 +3886,6 @@ export const contracts = {
         isOk: false,
         value: 304n,
       },
-      GOVERNANCE_ROLE: Uint8Array.from([0]),
     },
     non_fungible_tokens: [],
     fungible_tokens: [],
@@ -4639,7 +4259,7 @@ export const contracts = {
         name: "reject-expired-step",
         access: "private",
         args: [
-          { name: "step", type: "bool" },
+          { name: "step_", type: "bool" },
           {
             name: "context",
             type: {
@@ -4700,7 +4320,7 @@ export const contracts = {
         },
       } as TypedAbiFunction<
         [
-          step: TypedAbiArg<boolean, "step">,
+          step_: TypedAbiArg<boolean, "step_">,
           context: TypedAbiArg<
             {
               done: boolean;
@@ -5416,15 +5036,6 @@ export const contracts = {
         },
         access: "constant",
       } as TypedAbiVariable<Response<null, bigint>>,
-      GOVERNANCE_ROLE: {
-        name: "GOVERNANCE_ROLE",
-        type: {
-          buffer: {
-            length: 1,
-          },
-        },
-        access: "constant",
-      } as TypedAbiVariable<Uint8Array>,
       INITIAL_SWEEP_FEE: {
         name: "INITIAL_SWEEP_FEE",
         type: "uint128",
@@ -5544,7 +5155,6 @@ export const contracts = {
         isOk: false,
         value: 510n,
       },
-      GOVERNANCE_ROLE: Uint8Array.from([0]),
       INITIAL_SWEEP_FEE: 1_000n,
       MAX_ADDRESS_VERSION: 6n,
       mAX_ADDRESS_VERSION_BUFF_20: 4n,

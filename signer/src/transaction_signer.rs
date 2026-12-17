@@ -264,8 +264,8 @@ impl StacksSignRequestId {
             StacksTx::SettlementContract(deploy) => {
                 StacksSignRequestId::SmartContract(deploy.contract)
             }
-            StacksTx::ContractCall(ContractCall::InitializeSettlement(_)) => {
-                StacksSignRequestId::Handoff(HandoffStep::Initialize)
+            StacksTx::ContractCall(ContractCall::SetSignersUtxo(_)) => {
+                StacksSignRequestId::Handoff(HandoffStep::SetSignersUtxo)
             }
             StacksTx::ContractCall(ContractCall::UpdateProtocolContract(contract)) => {
                 StacksSignRequestId::Handoff(HandoffStep::MoveRole(contract.role))
@@ -857,7 +857,7 @@ where
             }
             StacksTx::StxTransfer(transfer) => transfer.validate(ctx, request.tx_fee).await?,
             StacksTx::SettlementContract(deploy) => deploy.validate(ctx, &req_ctx).await?,
-            StacksTx::ContractCall(ContractCall::InitializeSettlement(contract)) => {
+            StacksTx::ContractCall(ContractCall::SetSignersUtxo(contract)) => {
                 contract.validate(ctx, &req_ctx).await?
             }
             StacksTx::ContractCall(ContractCall::UpdateProtocolContract(contract)) => {

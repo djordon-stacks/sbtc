@@ -71,27 +71,6 @@ pub enum Error {
     /// Settlement data has more withdrawals than `settle` takes.
     #[error("settlement data has {0} withdrawals, more than the {max} that settle takes", max = crate::settlement::MAX_SETTLEMENT_WITHDRAWALS)]
     TooManySettledWithdrawals(usize),
-    /// Admin actions move more roles than `settle` takes.
-    #[error("admin actions move {0} roles, more than the {max} that settle takes", max = crate::settlement::MAX_SETTLEMENT_ROLE_CHANGES)]
-    TooManyRoleChanges(usize),
-    /// A new token name is not ASCII or is longer than `settle` takes.
-    #[error("token name {0:?} is not ASCII or is longer than {max} bytes", max = crate::settlement::MAX_TOKEN_NAME_LENGTH)]
-    InvalidTokenName(String),
-    /// A new token symbol is not ASCII or is longer than `settle` takes.
-    #[error("token symbol {0:?} is not ASCII or is longer than {max} bytes", max = crate::settlement::MAX_TOKEN_SYMBOL_LENGTH)]
-    InvalidTokenSymbol(String),
-    /// A new token URI is longer than `settle` takes.
-    #[error("token URI has {0} characters, more than {max}", max = crate::settlement::MAX_TOKEN_URI_LENGTH)]
-    TokenUriTooLong(usize),
-    /// A key rotation has too few or too many keys, or a threshold that
-    /// is not more than half of them.
-    #[error("key rotation to {signatures_required} of {keys} keys is invalid")]
-    InvalidKeyRotation {
-        /// The number of keys in the new set.
-        keys: usize,
-        /// The new set's threshold.
-        signatures_required: u16,
-    },
     /// Settlement data that passed validation could not be built as a
     /// Clarity value.
     #[error("could not build the settlement data as a Clarity value: {0}")]

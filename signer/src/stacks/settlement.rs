@@ -1,9 +1,10 @@
 //! Stacks transactions for hidden-key custody.
 //!
-//! The signers deploy the settlement contracts and hand the protocol over
-//! to them through their multisig wallet, the same way they deploy the
-//! original contracts and rotate keys. After the hand-off no Stacks
-//! principal has authority over sBTC. The signers call `settle` for each
+//! The signers deploy the settlement contracts and hand the deposit and
+//! withdrawal roles over to them through their multisig wallet, the same
+//! way they deploy the original contracts and rotate keys. The bootstrap
+//! contract keeps the governance role, so the signers still rotate keys
+//! and move roles with its wrappers. The signers call `settle` for each
 //! confirmed sweep, and `reject` for expired withdrawal requests, from the
 //! same wallet, though anyone can call both.
 //!
@@ -54,8 +55,7 @@ pub const SETTLEMENT_CONTRACTS: [SmartContract; 4] = [
 ];
 
 /// The original sBTC contracts that the settlement contracts call.
-const SBTC_CONTRACT_REFERENCES: [&str; 3] =
-    ["sbtc-registry", "sbtc-token", "sbtc-bootstrap-signers"];
+const SBTC_CONTRACT_REFERENCES: [&str; 2] = ["sbtc-registry", "sbtc-token"];
 
 /// Return the source of a settlement contract for deploying from
 /// `deployer`.
@@ -170,7 +170,7 @@ pub struct SettlementUtxo {
 }
 
 impl SettlementUtxo {
-    /// The Clarity value that `initialize` takes and
+    /// The Clarity value that `set-signers-utxo` takes and
     /// `get-signers-utxo` returns. The txid is in the displayed order.
     pub fn as_clarity_value(&self) -> ClarityValue {
         let txid = sbtc::settlement::txid_stacks_bytes(&self.outpoint.txid);
@@ -228,19 +228,21 @@ impl SettlementUtxo {
     }
 }
 
-/// The `initialize` call of `sbtc-settlement`, made by the signers'
+/// The `set-signers-utxo` call of `sbtc-settlement`, made by the signers'
 /// multisig wallet.
 ///
-/// It starts `sbtc-settlement` at the current signers' UTXO.
+/// It starts `sbtc-settlement` at the current signers' UTXO. The contract
+/// takes later calls too, to recover from a sweep that cannot settle, but
+/// we only make the first.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
-pub struct InitializeSettlement {
+pub struct SetSignersUtxo {
     /// The signers' UTXO the first hidden-key sweep spends.
     pub utxo: SettlementUtxo,
     /// The address that deployed `sbtc-settlement`.
     pub deployer: StacksAddress,
 }
 
-impl AsTxPayload for InitializeSettlement {
+impl AsTxPayload for SetSignersUtxo {
     fn tx_payload(&self) -> TransactionPayload {
         TransactionPayload::ContractCall(self.as_contract_call())
     }
@@ -249,9 +251,9 @@ impl AsTxPayload for InitializeSettlement {
     }
 }
 
-impl AsContractCall for InitializeSettlement {
+impl AsContractCall for SetSignersUtxo {
     const CONTRACT_NAME: &'static str = "sbtc-settlement";
-    const FUNCTION_NAME: &'static str = "initialize";
+    const FUNCTION_NAME: &'static str = "set-signers-utxo";
 
     fn deployer_address(&self) -> &StacksAddress {
         &self.deployer
@@ -261,12 +263,12 @@ impl AsContractCall for InitializeSettlement {
         vec![self.utxo.as_clarity_value()]
     }
 
-    /// Initialize only when every signer would build the first hidden-key
-    /// sweep on the same UTXO, and nothing swept earlier still needs the
+    /// Set the signers' UTXO only when every signer would build the first
+    /// hidden-key sweep on it, and nothing swept earlier still needs the
     /// old contracts:
     ///
-    /// 1. Hidden-key custody is active and `sbtc-settlement` is not
-    ///    initialized.
+    /// 1. Hidden-key custody is active and `sbtc-settlement` has no
+    ///    signers' UTXO.
     /// 2. The UTXO is our signers' UTXO at the chain tip, confirmed at
     ///    `height`, and no transaction in the mempool spends it. Signers
     ///    make no sweeps after the activation height until the hand-off,
@@ -355,26 +357,37 @@ where
 /// The steps of the hand-off to the settlement contracts, in order.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum HandoffStep {
-    /// Call `sbtc-settlement.initialize`.
-    Initialize,
+    /// Call `sbtc-settlement.set-signers-utxo`.
+    SetSignersUtxo,
     /// Move this role to its settlement contract.
     MoveRole(ProtocolRole),
 }
 
-/// Return the settlement contract that takes over `role`.
-pub fn role_contract(role: ProtocolRole, settlement_deployer: &StacksAddress) -> PrincipalData {
+/// The roles that move to the settlement contracts, in the order they
+/// move. `sbtc-settlement` settles only once both have moved.
+pub const HANDOFF_ROLES: [ProtocolRole; 2] = [ProtocolRole::Deposit, ProtocolRole::Withdrawal];
+
+/// Return the settlement contract that takes over `role`, or `None` for
+/// the governance role, which stays with `sbtc-bootstrap-signers`.
+pub fn role_contract(
+    role: ProtocolRole,
+    settlement_deployer: &StacksAddress,
+) -> Option<PrincipalData> {
     let name = match role {
-        ProtocolRole::Governance => SmartContract::SbtcSettlement,
+        ProtocolRole::Governance => return None,
         ProtocolRole::Deposit => SmartContract::SbtcSettlementDeposit,
         ProtocolRole::Withdrawal => SmartContract::SbtcSettlementWithdrawal,
     };
     let issuer = StandardPrincipalData::from(settlement_deployer.clone());
     let name = ContractName::from(name.contract_name());
-    PrincipalData::Contract(QualifiedContractIdentifier { issuer, name })
+    Some(PrincipalData::Contract(QualifiedContractIdentifier {
+        issuer,
+        name,
+    }))
 }
 
 /// Return the next hand-off step given the chain state, or `None` once
-/// the settlement contracts hold every role.
+/// the settlement contracts hold the deposit and withdrawal roles.
 pub async fn next_handoff_step<C>(ctx: &C) -> Result<Option<HandoffStep>, Error>
 where
     C: Context + Send + Sync,
@@ -387,15 +400,11 @@ where
         .await?
         .is_none()
     {
-        return Ok(Some(HandoffStep::Initialize));
+        return Ok(Some(HandoffStep::SetSignersUtxo));
     }
-    for role in [
-        ProtocolRole::Deposit,
-        ProtocolRole::Withdrawal,
-        ProtocolRole::Governance,
-    ] {
+    for role in HANDOFF_ROLES {
         let active = stacks.get_active_protocol(&config.deployer, role).await?;
-        if active != Some(role_contract(role, &settlement_deployer)) {
+        if active != role_contract(role, &settlement_deployer) {
             return Ok(Some(HandoffStep::MoveRole(role)));
         }
     }
@@ -439,9 +448,8 @@ impl AsContractCall for UpdateProtocolContract {
     }
 
     /// Move a role only when it is the next hand-off step: after
-    /// `initialize`, deposit then withdrawal then governance, each to its
-    /// settlement contract. Governance goes last because the bootstrap
-    /// contract cannot move roles once it loses it.
+    /// `set-signers-utxo`, deposit then withdrawal, each to its settlement
+    /// contract.
     async fn validate<C>(&self, ctx: &C, req_ctx: &ReqContext) -> Result<(), Error>
     where
         C: Context + Send + Sync,
@@ -453,7 +461,8 @@ impl AsContractCall for UpdateProtocolContract {
         if self.deployer != config.deployer {
             return Err(Error::UnexpectedSbtcDeployer(self.deployer.clone()));
         }
-        if self.contract != role_contract(self.role, &config.settlement_deployer()) {
+        if Some(&self.contract) != role_contract(self.role, &config.settlement_deployer()).as_ref()
+        {
             return Err(Error::UnexpectedRoleContract {
                 role: self.role,
                 contract: self.contract.clone(),
@@ -632,8 +641,8 @@ impl AsContractCall for RejectExpiredWithdrawal {
     fn as_contract_args(&self) -> Vec<ClarityValue> {
         vec![ClarityValue::UInt(self.request_id.into())]
     }
-    /// Reject only a pending request whose deadline is at or before the
-    /// expiry height of `sbtc-settlement`. The contract checks the
+    /// Reject only a pending request whose deadline is before the expiry
+    /// height of `sbtc-settlement`. The contract checks the
     /// deadline too, so this only keeps us from paying for a call that
     /// fails.
     async fn validate<C>(&self, ctx: &C, req_ctx: &ReqContext) -> Result<(), Error>
@@ -734,12 +743,12 @@ pub struct SettlementState {
     /// The signers' UTXO that the next sweep spends.
     pub utxo: SettlementUtxo,
     /// The contract's expiry height. It rejects withdrawal requests whose
-    /// deadline is at or before it.
+    /// deadline is before it.
     pub expiry_height: BitcoinBlockHeight,
 }
 
 /// Read the state of `sbtc-settlement` into the signer state. It is `None`
-/// until `initialize`.
+/// until `set-signers-utxo`.
 pub async fn refresh_settlement_state<C>(ctx: &C) -> Result<(), Error>
 where
     C: Context + Send + Sync,
@@ -779,13 +788,14 @@ fn tuple(fields: Vec<(&'static str, ClarityValue)>) -> ClarityValue {
 }
 
 /// Return whether `sbtc-settlement` would reject a request made at
-/// `request_height`: its deadline is at or before `expiry_height`, the
-/// expiry height of the contract.
+/// `request_height`: its deadline is before `expiry_height`, the expiry
+/// height of the contract. The deadline is the last height at which a
+/// package can be rooted and still pay the request.
 pub fn reject_is_due(
     request_height: BitcoinBlockHeight,
     expiry_height: BitcoinBlockHeight,
 ) -> bool {
-    *expiry_height >= (*request_height).saturating_add(crate::WITHDRAWAL_BLOCKS_EXPIRY)
+    *expiry_height > (*request_height).saturating_add(crate::WITHDRAWAL_BLOCKS_EXPIRY)
 }
 
 #[cfg(test)]

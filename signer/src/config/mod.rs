@@ -424,65 +424,6 @@ pub struct HiddenKeyCustodyConfig {
     /// Stacks wallet has this address.
     #[serde(default, deserialize_with = "parse_optional_stacks_address")]
     pub settlement_deployer: Option<StacksAddress>,
-    /// Protocol changes to commit in each sweep. Every signer must have
-    /// the same ones configured or it refuses to sign.
-    #[serde(default)]
-    pub admin_actions: AdminActionsConfig,
-}
-
-/// Protocol changes, committed in sweeps, that the signers apply through
-/// the settlement contract.
-#[derive(Deserialize, Clone, Debug, Default, PartialEq, Eq)]
-pub struct AdminActionsConfig {
-    /// Registry roles to move, as (role byte, contract principal) pairs.
-    #[serde(default)]
-    pub set_roles: Vec<(u8, String)>,
-    /// A new token name.
-    #[serde(default)]
-    pub token_name: Option<String>,
-    /// A new token symbol.
-    #[serde(default)]
-    pub token_symbol: Option<String>,
-    /// A new token URI. An empty string removes the URI.
-    #[serde(default)]
-    pub token_uri: Option<String>,
-}
-
-impl AdminActionsConfig {
-    /// Convert into the admin actions of a sweep's settlement data.
-    pub fn to_admin_actions(&self) -> Result<sbtc::settlement::AdminActions, Error> {
-        use sbtc::settlement::ProtocolRole;
-        let set_roles = self
-            .set_roles
-            .iter()
-            .map(|(role, contract)| {
-                let role = match role {
-                    0 => ProtocolRole::Governance,
-                    1 => ProtocolRole::Deposit,
-                    2 => ProtocolRole::Withdrawal,
-                    _ => return Err(Error::InvalidConfiguration),
-                };
-                let contract = clarity::vm::types::PrincipalData::parse(contract)
-                    .map_err(|_| Error::InvalidConfiguration)?;
-                Ok((role, contract))
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-        let token_uri = self
-            .token_uri
-            .as_ref()
-            .map(|uri| (!uri.is_empty()).then(|| uri.clone()));
-        let actions = sbtc::settlement::AdminActions {
-            set_roles,
-            token_name: self.token_name.clone(),
-            token_symbol: self.token_symbol.clone(),
-            token_uri,
-            rotate_keys: None,
-        };
-        actions
-            .validate()
-            .map_err(|_| Error::InvalidConfiguration)?;
-        Ok(actions)
-    }
 }
 
 /// Signer-specific configuration
@@ -599,14 +540,6 @@ impl Validatable for SignerConfig {
         if self.bootstrap_signing_set.len() > sbtc::MAX_SIGNERS {
             let err = SignerConfigError::TooManySigners(self.bootstrap_signing_set.len());
             return Err(ConfigError::Message(err.to_string()));
-        }
-
-        if let Some(custody) = &self.hidden_key_custody
-            && custody.admin_actions.to_admin_actions().is_err()
-        {
-            return Err(ConfigError::Message(
-                "signer.hidden_key_custody.admin_actions are invalid or exceed the limits of the settlement contract".to_string(),
-            ));
         }
 
         let v2_signing_block_height = self.v2_signing_block_height();

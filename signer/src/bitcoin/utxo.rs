@@ -40,7 +40,6 @@ use sbtc::idpack::Decodable as _;
 use sbtc::idpack::Encodable as _;
 use sbtc::idpack::Segmenter as _;
 use sbtc::idpack::Segments;
-use sbtc::settlement::AdminActions;
 use sbtc::settlement::MAX_SETTLEMENT_WITHDRAWALS;
 use sbtc::settlement::PackagePosition;
 use sbtc::settlement::SettledDeposit;
@@ -455,8 +454,6 @@ impl SignerBtcState {
 /// not come from the requests it services.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettlementContext {
-    /// The protocol changes the sweep authorizes.
-    pub actions: AdminActions,
     /// The Bitcoin chain tip height that the package is built at, which
     /// is every transaction's lock time and part of every key's path.
     pub height: u64,
@@ -473,6 +470,23 @@ pub struct SettlementContext {
 }
 
 impl SettlementContext {
+    /// The settlement context of a sweep package built at `height` from
+    /// the key sets of its positions. Its count is 0 until the package is
+    /// built.
+    pub fn new(
+        height: u64,
+        positions: Vec<CustodyKeySet>,
+        announcements: Vec<sbtc::custody::CustodyKeyAnnouncement>,
+    ) -> Self {
+        Self {
+            height,
+            positions,
+            position: 0,
+            count: 0,
+            announcements,
+        }
+    }
+
     /// The position of the transaction built from this context in its
     /// package.
     pub fn package_position(&self) -> Result<PackagePosition, Error> {
@@ -1231,7 +1245,7 @@ impl BitcoinSignerSet {
         // Once the settlement contracts hold the protocol, every sweep is
         // a hidden-key sweep. Between the activation height and the
         // hand-off there are no sweeps, so that the UTXO that
-        // `sbtc-settlement` is initialized with is never spent by an
+        // `sbtc-settlement` starts at is never spent by an
         // earlier kind of sweep.
         if ctx.state().settlement_active() {
             return Ok(Self::V3 {
@@ -1890,11 +1904,9 @@ impl<'a> UnsignedTransaction<'a> {
     /// expects. The contract charges each request an even share of the
     /// sweep's fee, which is what [`FeeAssessmentMethod::Even`] assesses.
     pub fn settlement_data(&self) -> Result<SettlementData, Error> {
-        let context = self
-            .signer_utxo
-            .settlement
-            .as_ref()
-            .ok_or(Error::MissingSettlementContext)?;
+        if self.signer_utxo.settlement.is_none() {
+            return Err(Error::MissingSettlementContext);
+        }
 
         let deposits = self
             .requests
@@ -1916,11 +1928,7 @@ impl<'a> UnsignedTransaction<'a> {
             .map(|withdrawal| withdrawal.request_id)
             .collect();
 
-        let settlement = SettlementData {
-            deposits,
-            withdrawals,
-            actions: context.actions.clone(),
-        };
+        let settlement = SettlementData { deposits, withdrawals };
         settlement.validate()?;
         Ok(settlement)
     }
@@ -4398,7 +4406,6 @@ mod tests {
             resolve_announcements(&announcements, &anchor, CUSTODY_TEST_HEIGHT, &signers, 2)
                 .unwrap();
         SettlementContext {
-            actions: AdminActions::default(),
             height: CUSTODY_TEST_HEIGHT,
             positions,
             position: 0,

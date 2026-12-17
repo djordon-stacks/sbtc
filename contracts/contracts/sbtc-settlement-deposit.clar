@@ -1,11 +1,9 @@
 ;; sBTC Settlement Deposit contract
 ;;
 ;; Holds the deposit role and mints sBTC for deposits swept into the
-;; signers' UTXO. Only the registry's active governance contract, which
-;; is sbtc-settlement once the signers hand off their roles, can call it.
+;; signers' UTXO. Only sbtc-settlement can call it.
 
 ;; protocol contract types
-(define-constant GOVERNANCE_ROLE 0x00)
 (define-constant DEPOSIT_ROLE 0x01)
 
 ;; error codes
@@ -15,7 +13,7 @@
 (define-constant ERR_DEPOSIT_REPLAY (err u301))
 ;; The fee leaves nothing to mint
 (define-constant ERR_FEE_EXCEEDS_AMOUNT (err u302))
-;; The caller is not the active governance contract
+;; The caller is not sbtc-settlement
 (define-constant ERR_INVALID_CALLER (err u304))
 ;; The deposit outpoint is not the outpoint of its input
 (define-constant ERR_DEPOSIT_OUTPOINT (err u306))
@@ -36,7 +34,8 @@
 ;; is already completed, or that `fee` leaves nothing to mint, is skipped.
 ;;
 ;; The caller checks that the sweep at `sweep-txid` confirmed in block
-;; `burn-hash` at `burn-height`.
+;; `burn-hash` at `burn-height`, and that this contract holds the deposit
+;; role.
 (define-public (complete-deposits
 		(deposits (list 50 {
 			txid: (buff 32),
@@ -56,11 +55,7 @@
 		(sweep-txid (buff 32))
 	)
 	(begin
-		;; Check that the caller is the active governance contract
-		(asserts! (is-eq
-			(some contract-caller)
-			(contract-call? .sbtc-registry get-active-protocol GOVERNANCE_ROLE)
-		) ERR_INVALID_CALLER)
+		(asserts! (is-eq contract-caller .sbtc-settlement) ERR_INVALID_CALLER)
 		(let
 			(
 				(settled (fold settle-deposit deposits {
@@ -128,11 +123,14 @@
 			(fee (get fee context))
 			(result (complete-deposit deposit context))
 		)
-		;; At most one result and one mint per deposit, so both lists fit.
+		;; A fold step cannot return an error, and neither append can fail:
+		;; each deposit adds at most one entry to lists that fit them all.
 		(merge context {
 			index: (+ (get index context) u1),
+			;; #[allow(panic)]
 			results: (unwrap-panic (as-max-len? (append (get results context) result) u50)),
 			mints: (if (is-ok result)
+				;; #[allow(panic)]
 				(unwrap-panic (as-max-len?
 					(append (get mints context) {
 						amount: (- (get amount deposit) fee),
@@ -185,7 +183,7 @@
 		(asserts! (> amount fee) ERR_FEE_EXCEEDS_AMOUNT)
 		(asserts! (is-none (contract-call? .sbtc-registry get-deposit-status txid vout-index)) ERR_DEPOSIT_REPLAY)
 		;; This fails, writing nothing, only when this contract does not
-		;; hold the deposit role.
+		;; hold the deposit role, which the caller checked.
 		(try! (contract-call? .sbtc-registry complete-deposit
 			txid
 			vout-index
@@ -199,8 +197,7 @@
 	)
 )
 
-;; Mint the completed deposits in one call. The registry recorded them,
-;; so this contract holds the deposit role and the mint succeeds.
+;; Mint the completed deposits in one call.
 (define-private (mint (mints (list 50 { amount: uint, recipient: principal })))
 	(if (is-eq (len mints) u0)
 		(ok true)

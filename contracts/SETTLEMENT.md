@@ -1,30 +1,38 @@
 # sBTC settlement contracts
 
-These contracts replace the signer principal's authority over sBTC. Each
-sweep commits, in its `OP_RETURN`, to everything Stacks should do because
-of it. Anyone can submit the sweep with its settlement data to
-`sbtc-settlement`, which checks it against Bitcoin, charges each request
-an even share of the sweep's fee, mints deposits, accepts withdrawals,
-rejects expired withdrawal requests and applies admin actions in one
-call. Anyone can also reject an expired withdrawal request.
+These contracts take minting and withdrawal processing away from the
+signer principal. Each sweep commits, in its `OP_RETURN`, to the deposits
+it mints and the withdrawals it pays. Anyone can submit the sweep with
+its settlement data to `sbtc-settlement`, which checks it against
+Bitcoin, charges each request an even share of the sweep's fee, mints
+deposits, accepts withdrawals and rejects expired withdrawal requests in
+one call. Anyone can also reject an expired withdrawal request.
+
+Admin actions stay with the registry's signer principal, as explicit
+contract calls. `sbtc-bootstrap-signers` keeps the governance role, so
+role changes and key rotations go through its wrappers as they do today,
+and the signer principal sets the signers' UTXO with `set-signers-utxo`.
+
+The contracts track the signers' UTXO by outpoint only. They do not care
+which keys lock it, so they work the same whether the signers keep their
+keys between sweeps or switch them with every sweep.
 
 The contracts are Clarity 6, which adds `verify-merkle-proof`, so they
 can only be deployed once Stacks is in epoch 4.0.
 
 ## Contracts
 
-| Contract                     | Registry role       | Purpose                                                         |
-| ---------------------------- | ------------------- | --------------------------------------------------------------- |
-| `sbtc-bitcoin`               | none                | Read-only Bitcoin header, merkle proof and transaction parsing. |
-| `sbtc-settlement`            | governance (`0x00`) | `settle`, `reject`, admin actions and the settlement state.     |
-| `sbtc-settlement-deposit`    | deposit (`0x01`)    | Mints deposits, callable only by the governance contract.       |
-| `sbtc-settlement-withdrawal` | withdrawal (`0x02`) | Users start withdrawals here; the rest only by governance.      |
+| Contract                     | Registry role       | Purpose                                                           |
+| ---------------------------- | ------------------- | ----------------------------------------------------------------- |
+| `sbtc-bitcoin`               | none                | Read-only Bitcoin header, merkle proof and transaction parsing.   |
+| `sbtc-settlement`            | none                | `settle`, `reject`, `set-signers-utxo` and the settlement state.  |
+| `sbtc-settlement-deposit`    | deposit (`0x01`)    | Mints deposits, callable only by `sbtc-settlement`.               |
+| `sbtc-settlement-withdrawal` | withdrawal (`0x02`) | Users start withdrawals here; the rest only by `sbtc-settlement`. |
 
 The registry gives each contract one role, so the work is split across
-three contracts that hold roles. `sbtc-settlement-deposit` and
+two contracts that hold roles. `sbtc-settlement-deposit` and
 `sbtc-settlement-withdrawal` accept protocol calls only when
-`contract-caller` is the registry's current governance contract
-(`get-active-protocol 0x00`).
+`contract-caller` is `sbtc-settlement`.
 
 ## Byte order
 
@@ -69,13 +77,8 @@ idpack as in version 2 sweeps. They let anyone who follows Bitcoin learn
 which withdrawals a sweep paid before it settles on Stacks. The contract
 does not read them, since the commitment covers the withdrawals, and it
 does not check the magic bytes, which depend on the network. Version
-`0x03` marks a settlement commitment. The commitment is
-
-```clarity
-(sha256 (unwrap-panic (to-consensus-buff? settlement)))
-```
-
-where `settlement` has the type
+`0x03` marks a settlement commitment. The commitment is the SHA-256 of
+`(to-consensus-buff? settlement)`, where `settlement` has the type
 
 ```clarity
 {
@@ -86,24 +89,18 @@ where `settlement` has the type
     recipient: principal,
   }),
   withdrawals: (list 100 uint),
-  actions: {
-    set-roles: (list 3 { role: (buff 1), contract: principal }),
-    token-name: (optional (string-ascii 32)),
-    token-symbol: (optional (string-ascii 10)),
-    token-uri: (optional (optional (string-utf8 256))),
-    rotate-keys: (optional {
-      new-keys: (list 128 (buff 33)),
-      new-aggregate-pubkey: (buff 33),
-      new-signature-threshold: uint,
-    }),
-  },
 }
 ```
 
 - `deposits`: `txid` and `vout-index` are the deposit's outpoint and must
   equal input `i + 1`'s outpoint. `amount` is the outpoint's value.
 - `withdrawals`: output `i + 2` pays request `withdrawals[i]`.
-- `actions`: see admin actions below.
+
+Everything in the settlement data can be read from Bitcoin: the deposit
+outpoints are the sweep's inputs, their amounts and recipients are in the
+deposit transactions and the scripts the sweep spends, and the
+withdrawal IDs are in the `OP_RETURN`. So anyone can rebuild the data and
+settle a sweep without the signers.
 
 `sbtc-settlement` exposes `settlement-commitment` and
 `read-commitment-script` as read-only functions so that off-chain code can
@@ -114,7 +111,7 @@ check its own encoding.
 The signers build a package of up to 25 chained sweeps from a confirmed
 signers' UTXO: the sweep at position 0 spends it, and each later sweep
 spends the signers' UTXO of the one before. They pay a request in a
-package only while that confirmed UTXO is before the request's deadline,
+package only while that confirmed UTXO is at or before the request's deadline,
 but a later sweep in the package can confirm after the deadline. If
 settling an earlier sweep rejected the request, the requester would get
 both the BTC and their sBTC back.
@@ -122,7 +119,7 @@ both the BTC and their sBTC back.
 So `sbtc-settlement` stores the last settled sweep's package: its
 position, its count and its root height, the confirmation height of the
 signers' UTXO that the package's first sweep spent. `get-package` returns
-it. `initialize` sets it to a finished package of one, with the starting
+it. `set-signers-utxo` sets it to a finished package of one, with the starting
 UTXO's height as its root height.
 
 A sweep at position 0 has the stored signers' UTXO's height as its root
@@ -162,7 +159,10 @@ all three from Bitcoin Core's `gettxoutproof`.
 
 `settle` fails, and changes nothing, if any of these fail:
 
-1. `sbtc-settlement` holds the governance role and has been initialized.
+1. `set-signers-utxo` has been called, and `sbtc-settlement-deposit` and
+   `sbtc-settlement-withdrawal` hold the deposit and withdrawal roles
+   (`is-active`). Checking both roles first means a request is never
+   skipped because a role moved away.
 2. `(get-burn-block-info? header-hash height)` equals the reverse of
    `sha256(sha256(header))`.
 3. `tx` is not 64 bytes long, is in non-witness format, and
@@ -187,8 +187,7 @@ Then it:
    2. rejects expired requests, as in withdrawals below,
    3. records the fee, when the sweep has requests, which sets the
       minimum max fee of new requests.
-4. Applies the admin actions.
-5. Stores output 0 as the signers' UTXO, with `height` as its
+4. Stores output 0 as the signers' UTXO, with `height` as its
    confirmation height and its value as its amount, and stores the
    sweep's package.
 
@@ -196,7 +195,8 @@ Each role contract takes all of a sweep's items in one call, checks its
 caller once, and mints in one call to the token's `protocol-mint-many`.
 
 `settle` never fails because of a single deposit or withdrawal, since
-nothing could move the contract past a sweep it cannot settle.
+only `set-signers-utxo` can move the contract past a sweep it cannot
+settle.
 
 `settle` checks the header and passes the merkle root and header hash to
 the private function `settle-verified`, which does everything else.
@@ -226,34 +226,33 @@ against Bitcoin.
 
 ### Events
 
-`settle` prints one event per deposit, withdrawal, rejection, rotation
-and role change, and one at the end, all from `sbtc-settlement`. The role
+`settle` prints one event per deposit, withdrawal and rejection, and one
+at the end, all from `sbtc-settlement`. The role
 contracts return each item's result for it to print. `result` is
 `(ok true)`, or for a deposit or withdrawal `(ok fee)` with the fee
 charged, or the `(err code)` that made it skip the item.
 
-| Topic                | Fields                                                                                |
-| -------------------- | ------------------------------------------------------------------------------------- |
-| `settle-deposit`     | `index`, `txid`, `vout-index`, `amount`, `fee`, `recipient`, `result`                 |
-| `settle-withdrawal`  | `index`, `request-id`, `result`                                                       |
-| `settle-reject`      | `request-id`, `result`                                                                |
-| `settle-rotate-keys` | `new-principal`, `result`, `stx`                                                      |
-| `settle-set-role`    | `role`, `contract`, `result`                                                          |
-| `settle`             | `sweep-txid`, `burn-hash`, `burn-height`, `fee`, `signers-utxo`, `package`, `actions` |
+| Topic               | Fields                                                                     |
+| ------------------- | -------------------------------------------------------------------------- |
+| `settle-deposit`    | `index`, `txid`, `vout-index`, `amount`, `recipient`, `result`             |
+| `settle-withdrawal` | `index`, `request-id`, `result`                                            |
+| `settle-reject`     | `request-id`, `result`                                                     |
+| `settle`            | `sweep-txid`, `burn-hash`, `burn-height`, `fee`, `signers-utxo`, `package` |
+| `set-signers-utxo`  | `signers-utxo`                                                             |
 
 Skip codes from the role contracts. Those below `u306` and `u509` have
 the same values as in `sbtc-deposit` and `sbtc-withdrawal`.
 
-| Code   | Reason                                                          |
-| ------ | --------------------------------------------------------------- |
-| `u301` | The deposit is already completed.                               |
-| `u302` | The deposit's fee is at least its amount.                       |
-| `u306` | The deposit outpoint is not input `i + 1`'s outpoint.           |
-| `u503` | The withdrawal request does not exist.                          |
-| `u505` | The withdrawal request is not pending.                          |
-| `u510` | Output `i + 2` does not pay the request's recipient.            |
-| `u511` | Output `i + 2` does not pay the request's amount.               |
-| `u512` | `height` is not greater than the request's `block-height`.      |
+| Code   | Reason                                                     |
+| ------ | ---------------------------------------------------------- |
+| `u301` | The deposit is already completed.                          |
+| `u302` | The deposit's fee is at least its amount.                  |
+| `u306` | The deposit outpoint is not input `i + 1`'s outpoint.      |
+| `u503` | The withdrawal request does not exist.                     |
+| `u505` | The withdrawal request is not pending.                     |
+| `u510` | Output `i + 2` does not pay the request's recipient.       |
+| `u511` | Output `i + 2` does not pay the request's amount.          |
+| `u512` | `height` is not greater than the request's `block-height`. |
 
 ### Costs
 
@@ -291,7 +290,10 @@ sats. `get-recent-sweep-fees` returns it, oldest first.
 
 ### Accepting
 
-A request's deadline is its `block-height` plus 24.
+A request's deadline is its `block-height` plus 24: the last root height
+of a package that can pay it. The signers pay a request only while the
+chain tip is at or before its deadline, and a package's root is at or
+before the tip it was built at.
 
 `settle` accepts withdrawal `i` when:
 
@@ -302,8 +304,8 @@ A request's deadline is its `block-height` plus 24.
   `block-height`.
 
 The deadline is not checked. The signers only pay a request in a package
-whose root height is before its deadline, and once a sweep has paid a
-request, refusing it would leave it to be rejected and refunded.
+whose root height is at or before its deadline, and once a sweep has
+paid a request, refusing it would leave it to be rejected and refunded.
 
 Recipient scripts, from the request's `version` and `hashbytes`, as
 `recipient-script` in `sbtc-settlement-withdrawal` builds them:
@@ -322,9 +324,9 @@ records the acceptance in the registry.
 
 ### Rejecting
 
-A request expires once its deadline is at or before the expiry height.
-No later sweep can pay it then, because every later sweep's package has
-a root height at or after the expiry height.
+A request expires once its deadline is before the expiry height. No
+later sweep can pay it then, because every later sweep's package has a
+root height at or after the expiry height.
 
 `sbtc-settlement-withdrawal` keeps the pending requests made through it
 in a doubly linked list, oldest first, and removes a request when it is
@@ -344,12 +346,13 @@ After accepting a sweep's withdrawals, `settle` walks the list from the
 oldest request and rejects each one that has expired with the sweep's
 expiry height. It stops at the first that has not, after a failed
 rejection, or after 50 rejections, which keeps `settle` within one
-transaction's costs. A sweep that pays a request at its deadline accepts
-it before the walk, so the walk never sees it.
+transaction's costs. A sweep that pays a request after its deadline
+accepts it before the walk, so the walk never sees it.
 
 `reject (request-id uint)` can be called by anyone. It succeeds when the
-request is pending and its deadline is at or before the expiry height. It is for requests made before the hand-off, which
-are not in the list, and for any that a sweep left past its 50.
+request is pending and its deadline is before the expiry height. It is
+for requests made before the hand-off, which are not in the list, and
+for any that a sweep left past its 50.
 
 Rejecting unlocks the requester's sBTC and records the rejection in the
 registry.
@@ -389,66 +392,60 @@ as one sat.
 
 ## Admin actions
 
-Applied in this order:
+The registry's signer principal keeps its authority over the protocol,
+and uses it through explicit contract calls rather than sweeps:
 
-1. `token-name`, `token-symbol` and `token-uri`, when present, through the
-   token's `protocol-set-*` functions.
-2. `rotate-keys`, when present, through the registry's `rotate-keys`.
-3. Each entry of `set-roles` whose role is not governance, through the
-   registry's `update-protocol-contract`.
-4. The governance entry of `set-roles`, if any, last, because
-   `sbtc-settlement` loses the right to change roles once it is applied.
+- `sbtc-bootstrap-signers.update-protocol-contract-wrapper` moves a role
+  to another contract, which is how these contracts are upgraded.
+- `sbtc-bootstrap-signers.rotate-keys-wrapper` rotates the registry's
+  signer set. The contracts do not need to know: the rotation's sweep
+  spends the stored signers' UTXO like any other.
+- `sbtc-settlement.set-signers-utxo` sets the signers' UTXO.
 
-A role change that the registry refuses, such as a second governance
-entry, is skipped and shows in its `settle-set-role` event.
+The token's name, symbol and URI can only be changed by the governance
+contract, and `sbtc-bootstrap-signers` has no function for it, as today.
 
-After the handoff only `sbtc-settlement` can rotate the registry's keys,
-so a signer-set rotation is a `rotate-keys` action. The new signer
-principal is `sbtc-bootstrap-signers.pubkeys-to-principal` of the new
-keys and threshold. The rotation is skipped, with `(ok false)` in its
-`settle-rotate-keys` event, when the registry already holds the new keys
-and threshold, so every sweep of a package can carry it. It is also
-skipped when the set has fewer than two keys or a threshold that is not
-more than half of them and at most all of them, and a rotation that the
-registry refuses, such as one that reuses an aggregate key, shows its
-error in the event. When the registry's signer principal sent the `settle`
-transaction that applies the rotation, its whole STX balance moves to the
-new signer principal, and `stx` in the event is the amount moved.
+A successor to `sbtc-settlement` reads `get-signers-utxo` to take over the
+signers' UTXO, its confirmation height and amount, and `get-package` to
+take over the last sweep's package. Once the deposit or withdrawal role
+moves away, `settle` fails until a successor takes over.
 
-A contract that loses the governance role can no longer settle. Its
-successor reads `get-signers-utxo` to take over the signers' UTXO, its
-confirmation height and amount, and `get-package` to take over the last
-sweep's package.
-
-## Initialization
+## Setting the signers' UTXO
 
 ```clarity
-(define-public (initialize
+(define-public (set-signers-utxo
     (utxo { txid: (buff 32), vout: uint, height: uint, amount: uint })))
 ```
 
-`initialize` sets the starting signers' UTXO, its confirmation height and
-amount. Only the registry's current signer principal, as
-`tx-sender`, can call it, once. The handoff is:
+`set-signers-utxo` sets the signers' UTXO, its confirmation height and
+amount, and makes the next sweep start a package. Only the registry's
+current signer principal, as `tx-sender`, can call it. The handoff is:
 
-1. The signer principal calls `sbtc-settlement.initialize`.
+1. The signer principal calls `sbtc-settlement.set-signers-utxo`.
 2. The signer principal calls `sbtc-bootstrap-signers.update-protocol-contract-wrapper`
-   for the deposit role, then the withdrawal role, then the governance
-   role.
+   for the deposit role, then the withdrawal role.
 
-After step 2 no Stacks principal has authority over sBTC.
+After step 2 only a confirmed sweep can mint sBTC or accept a withdrawal.
+
+The signer principal can call it again to recover when a transaction
+that spends the stored UTXO cannot be settled, for example a sweep signed
+before the handoff that confirms after it. Requests that such a
+transaction paid stay pending in the contracts, so the signers must not
+let them expire unpaid.
 
 ## Errors and panics
 
-The contracts return errors with `try!` and `unwrap!`. They use
-`unwrap-panic` in two cases:
+The contracts return errors with `try!` and `unwrap!`, and use
+`unwrap-panic` only where neither works and the panic cannot happen:
 
-1. In functions that do not return a response, such as fold steps, where
-   the types guarantee success. For example, a fold over at most 50
-   deposits appends at most 50 results to a list of 50.
-2. After a write in a function whose errors the caller skips rather than
-   returns. Accepting a withdrawal burns the locked sBTC and then records
-   the acceptance in the registry. An error from the registry would skip
-   the request but keep the burn, so a panic aborts the transaction
-   instead. The burn shows that the contract holds the withdrawal role,
-   which is the registry's only check, so the panic cannot happen.
+1. Fold steps that append to a list, and `reverse-buff32`'s fold step. A
+   fold step returns its accumulator, not a response, so it has no error
+   to return. Each step adds at most one entry, and the list has room for
+   one per element of the folded list, so the append always fits.
+2. The registry calls that record an accepted or rejected withdrawal,
+   right after the token call that burns or unlocks its sBTC. The caller
+   skips a request whose result is an error, so an error there would skip
+   the request but keep the burn or unlock. The token call shows that the
+   contract holds the withdrawal role, the registry's only check, so the
+   registry call cannot fail; if it ever did, the panic aborts the whole
+   transaction instead of leaving a half-written request.

@@ -19,7 +19,6 @@ use bitcoin::hashes::sha256d;
 use bitcoin::opcodes::all::OP_RETURN;
 use bitcoin::script::Instruction;
 use bitcoin::script::PushBytesBuf;
-use bitcoin::secp256k1::PublicKey;
 use clarity::vm::ClarityName;
 use clarity::vm::errors::Error as ClarityError;
 use clarity::vm::types::PrincipalData;
@@ -42,26 +41,6 @@ pub const MAX_SETTLEMENT_DEPOSITS: usize = 50;
 /// The most withdrawals one sweep can settle. It matches the
 /// `withdrawals` list size in `sbtc-settlement`.
 pub const MAX_SETTLEMENT_WITHDRAWALS: usize = 100;
-
-/// The most role changes one sweep can make, from `set-roles` in
-/// `settle`.
-pub const MAX_SETTLEMENT_ROLE_CHANGES: usize = 3;
-
-/// The longest token name, in bytes, from `(string-ascii 32)` in
-/// `settle`.
-pub const MAX_TOKEN_NAME_LENGTH: usize = 32;
-
-/// The longest token symbol, in bytes, from `(string-ascii 10)` in
-/// `settle`.
-pub const MAX_TOKEN_SYMBOL_LENGTH: usize = 10;
-
-/// The longest token URI, in characters, from `(string-utf8 256)` in
-/// `settle`.
-pub const MAX_TOKEN_URI_LENGTH: usize = 256;
-
-/// The most keys a signer set can have, from `new-keys` in the registry's
-/// `rotate-keys`.
-pub const MAX_SIGNER_SET_SIZE: usize = 128;
 
 /// A role in the sBTC registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -97,92 +76,6 @@ pub struct SettledDeposit {
     pub recipient: PrincipalData,
 }
 
-/// A signer-set rotation that a sweep authorizes, which `settle` applies
-/// through the registry's `rotate-keys`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeyRotation {
-    /// The new signers' public keys, in the order the registry stores
-    /// them. The new multisig principal depends on this order.
-    pub new_keys: Vec<PublicKey>,
-    /// The number of signatures the new multisig principal requires.
-    pub signatures_required: u16,
-    /// The registry's aggregate-key field for this rotation. The registry
-    /// refuses a value it has seen before.
-    pub aggregate_key: [u8; 33],
-}
-
-impl KeyRotation {
-    /// Check the limits that the registry and `settle` impose: more than
-    /// one key, at most [`MAX_SIGNER_SET_SIZE`], and a threshold of more
-    /// than half of them.
-    pub fn validate(&self) -> Result<(), Error> {
-        let keys = self.new_keys.len();
-        let threshold = usize::from(self.signatures_required);
-        if !(2..=MAX_SIGNER_SET_SIZE).contains(&keys) || threshold <= keys / 2 || threshold > keys {
-            return Err(Error::InvalidKeyRotation {
-                keys,
-                signatures_required: self.signatures_required,
-            });
-        }
-        Ok(())
-    }
-}
-
-/// Protocol changes that a sweep authorizes.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AdminActions {
-    /// Registry roles to move to new contracts.
-    pub set_roles: Vec<(ProtocolRole, PrincipalData)>,
-    /// A new sBTC token name.
-    pub token_name: Option<String>,
-    /// A new sBTC token symbol.
-    pub token_symbol: Option<String>,
-    /// A new sBTC token URI. The outer option says whether to change the
-    /// URI and the inner one is the new URI, so `Some(None)` removes it.
-    /// This mirrors `settle`, whose `token-uri` is
-    /// `(optional (optional (string-utf8 256)))`.
-    pub token_uri: Option<Option<String>>,
-    /// A new signer set. `settle` skips it when the registry already
-    /// holds these keys and threshold, so every sweep of a package can
-    /// carry it.
-    pub rotate_keys: Option<KeyRotation>,
-}
-
-impl AdminActions {
-    /// Check the limits that the types of `settle`'s `actions` impose.
-    pub fn validate(&self) -> Result<(), Error> {
-        let invalid = |text: &str, max: usize| !text.is_ascii() || text.len() > max;
-        if self.set_roles.len() > MAX_SETTLEMENT_ROLE_CHANGES {
-            return Err(Error::TooManyRoleChanges(self.set_roles.len()));
-        }
-        if let Some(name) = &self.token_name
-            && invalid(name, MAX_TOKEN_NAME_LENGTH)
-        {
-            return Err(Error::InvalidTokenName(name.clone()));
-        }
-        if let Some(symbol) = &self.token_symbol
-            && invalid(symbol, MAX_TOKEN_SYMBOL_LENGTH)
-        {
-            return Err(Error::InvalidTokenSymbol(symbol.clone()));
-        }
-        if let Some(Some(uri)) = &self.token_uri {
-            let length = uri.chars().count();
-            if length > MAX_TOKEN_URI_LENGTH {
-                return Err(Error::TokenUriTooLong(length));
-            }
-        }
-        if let Some(rotation) = &self.rotate_keys {
-            rotation.validate()?;
-        }
-        Ok(())
-    }
-
-    /// Whether this holds no actions.
-    pub fn is_empty(&self) -> bool {
-        self == &Self::default()
-    }
-}
-
 /// Everything Stacks should do because of a sweep.
 ///
 /// Deposits are in the order of the sweep's inputs after input 0, and
@@ -194,8 +87,6 @@ pub struct SettlementData {
     pub deposits: Vec<SettledDeposit>,
     /// The IDs of the withdrawal requests the sweep pays.
     pub withdrawals: Vec<u64>,
-    /// The protocol changes the sweep authorizes.
-    pub actions: AdminActions,
 }
 
 fn name(name: &str) -> ClarityName {
@@ -224,13 +115,6 @@ fn buff(bytes: &[u8]) -> Result<Value, Error> {
     Value::buff_from(bytes.to_vec()).map_err(clarity_error)
 }
 
-fn optional(value: Option<Value>) -> Result<Value, Error> {
-    match value {
-        Some(value) => Value::some(value).map_err(clarity_error),
-        None => Ok(Value::none()),
-    }
-}
-
 /// Return a txid's bytes in the order Stacks uses, which is the reverse
 /// of the order Bitcoin hashes.
 pub fn txid_stacks_bytes(txid: &bitcoin::Txid) -> [u8; 32] {
@@ -249,7 +133,7 @@ impl SettlementData {
         if self.withdrawals.len() > MAX_SETTLEMENT_WITHDRAWALS {
             return Err(Error::TooManySettledWithdrawals(self.withdrawals.len()));
         }
-        self.actions.validate()
+        Ok(())
     }
 
     /// The settlement data as the Clarity value that `settle` takes.
@@ -275,67 +159,9 @@ impl SettlementData {
             .map(|request_id| Value::UInt((*request_id).into()))
             .collect();
 
-        let set_roles = self
-            .actions
-            .set_roles
-            .iter()
-            .map(|(role, contract)| {
-                tuple(vec![
-                    ("role", buff(&[role.to_byte()])?),
-                    ("contract", Value::Principal(contract.clone())),
-                ])
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let ascii = |text: &Option<String>| -> Result<Value, Error> {
-            let value = text
-                .as_ref()
-                .map(|text| Value::string_ascii_from_bytes(text.as_bytes().to_vec()))
-                .transpose()
-                .map_err(clarity_error)?;
-            optional(value)
-        };
-        let token_uri = match &self.actions.token_uri {
-            None => Value::none(),
-            Some(uri) => {
-                let inner = uri
-                    .as_ref()
-                    .map(|uri| Value::string_utf8_from_bytes(uri.as_bytes().to_vec()))
-                    .transpose()
-                    .map_err(clarity_error)?;
-                optional(Some(optional(inner)?))?
-            }
-        };
-        let rotate_keys = match &self.actions.rotate_keys {
-            None => None,
-            Some(rotation) => {
-                let new_keys = rotation
-                    .new_keys
-                    .iter()
-                    .map(|key| buff(&key.serialize()))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Some(tuple(vec![
-                    ("new-keys", list(new_keys)?),
-                    ("new-aggregate-pubkey", buff(&rotation.aggregate_key)?),
-                    (
-                        "new-signature-threshold",
-                        Value::UInt(rotation.signatures_required.into()),
-                    ),
-                ])?)
-            }
-        };
-        let actions = tuple(vec![
-            ("set-roles", list(set_roles)?),
-            ("token-name", ascii(&self.actions.token_name)?),
-            ("token-symbol", ascii(&self.actions.token_symbol)?),
-            ("token-uri", token_uri),
-            ("rotate-keys", optional(rotate_keys)?),
-        ])?;
-
         tuple(vec![
             ("deposits", list(deposits)?),
             ("withdrawals", list(withdrawals)?),
-            ("actions", actions),
         ])
     }
 
@@ -700,7 +526,6 @@ mod tests {
                 recipient: PrincipalData::Standard(StandardPrincipalData::transient()),
             }],
             withdrawals: vec![5],
-            actions: AdminActions::default(),
         }
     }
 
@@ -716,28 +541,7 @@ mod tests {
                 recipient: PrincipalData::parse(address).unwrap(),
             }],
             withdrawals: vec![5, 6],
-            actions: AdminActions {
-                set_roles: vec![(
-                    ProtocolRole::Deposit,
-                    PrincipalData::parse(&format!("{address}.sbtc-settlement-deposit")).unwrap(),
-                )],
-                token_name: Some("sBTC".to_string()),
-                token_symbol: Some("sBTC".to_string()),
-                token_uri: Some(Some("https://example.com/sbtc.json".to_string())),
-                rotate_keys: Some(KeyRotation {
-                    new_keys: vec![cross_check_key(2), cross_check_key(3)],
-                    signatures_required: 2,
-                    aggregate_key: [4; 33],
-                }),
-            },
         }
-    }
-
-    /// The public key of a secret key made of `byte`, as in
-    /// `contracts/tests/sbtc-settlement.test.ts`.
-    fn cross_check_key(byte: u8) -> PublicKey {
-        let secret = bitcoin::secp256k1::SecretKey::from_slice(&[byte; 32]).unwrap();
-        PublicKey::from_secret_key(bitcoin::secp256k1::SECP256K1, &secret)
     }
 
     #[test]
@@ -751,7 +555,7 @@ mod tests {
     }
 
     const CROSS_CHECK_COMMITMENT: &str =
-        "cf46a8d2858f905cae8fa7687a86da1ee8fa1a3354ccd4eabb8174be6351318a";
+        "5ddcdfa750ca5af1efbedcfb1c37edf663800eb2b6d1480cf95894002e4fcb8f";
 
     #[test]
     fn op_return_round_trips_the_package_and_commitment() {
@@ -779,52 +583,6 @@ mod tests {
         assert_eq!(PackagePosition::new(position, count).is_ok(), valid);
     }
 
-    /// Admin actions that `settle`'s types cannot hold are rejected.
-    #[test]
-    fn admin_actions_respect_the_contract_types() {
-        let at_limits = AdminActions {
-            set_roles: Vec::new(),
-            token_name: Some("n".repeat(MAX_TOKEN_NAME_LENGTH)),
-            token_symbol: Some("s".repeat(MAX_TOKEN_SYMBOL_LENGTH)),
-            token_uri: Some(Some("\u{e9}".repeat(MAX_TOKEN_URI_LENGTH))),
-            rotate_keys: None,
-        };
-        at_limits.validate().unwrap();
-
-        let long_name = AdminActions {
-            token_name: Some("n".repeat(MAX_TOKEN_NAME_LENGTH + 1)),
-            ..at_limits.clone()
-        };
-        let long_symbol = AdminActions {
-            token_symbol: Some("s".repeat(MAX_TOKEN_SYMBOL_LENGTH + 1)),
-            ..at_limits.clone()
-        };
-        let non_ascii = AdminActions {
-            token_name: Some("\u{e9}".to_string()),
-            ..at_limits.clone()
-        };
-        let long_uri = AdminActions {
-            token_uri: Some(Some("u".repeat(MAX_TOKEN_URI_LENGTH + 1))),
-            ..at_limits.clone()
-        };
-        assert!(matches!(
-            long_name.validate(),
-            Err(Error::InvalidTokenName(_))
-        ));
-        assert!(matches!(
-            long_symbol.validate(),
-            Err(Error::InvalidTokenSymbol(_))
-        ));
-        assert!(matches!(
-            non_ascii.validate(),
-            Err(Error::InvalidTokenName(_))
-        ));
-        assert!(matches!(
-            long_uri.validate(),
-            Err(Error::TokenUriTooLong(length)) if length == MAX_TOKEN_URI_LENGTH + 1
-        ));
-    }
-
     /// Changing any field changes the commitment.
     #[test]
     fn commitment_binds_every_field() {
@@ -839,39 +597,13 @@ mod tests {
         assert_ne!(data.commitment().unwrap(), base);
 
         let mut data = settlement();
-        data.actions.token_uri = Some(None);
+        data.deposits[0].outpoint.vout += 1;
         assert_ne!(data.commitment().unwrap(), base);
 
         let mut data = settlement();
-        data.actions.rotate_keys = Some(rotation(2, 2));
-        let rotated = data.commitment().unwrap();
-        assert_ne!(rotated, base);
-
-        data.actions.rotate_keys = Some(KeyRotation {
-            aggregate_key: [5; 33],
-            ..rotation(2, 2)
-        });
-        assert_ne!(data.commitment().unwrap(), rotated);
-    }
-
-    fn rotation(keys: u8, signatures_required: u16) -> KeyRotation {
-        KeyRotation {
-            new_keys: (1..=keys).map(cross_check_key).collect(),
-            signatures_required,
-            aggregate_key: [4; 33],
-        }
-    }
-
-    #[test_case(2, 2, true; "two of two")]
-    #[test_case(3, 2, true; "two of three")]
-    #[test_case(1, 1, false; "a single key")]
-    #[test_case(4, 2, false; "half of the keys")]
-    #[test_case(3, 4, false; "more signatures than keys")]
-    fn key_rotations_respect_the_registry(keys: u8, signatures_required: u16, valid: bool) {
-        assert_eq!(
-            rotation(keys, signatures_required).validate().is_ok(),
-            valid
-        );
+        data.deposits[0].recipient =
+            PrincipalData::parse("ST1PQHQKV0RJXZFY1DGX8MNSNYVE3VGZJSRTPGZGM").unwrap();
+        assert_ne!(data.commitment().unwrap(), base);
     }
 
     /// The Clarity tuple serializes its fields in name order, as
@@ -884,9 +616,9 @@ mod tests {
             .serialize_to_vec()
             .unwrap();
         // 0x0c is the tuple type prefix, followed by a 4-byte field count.
-        assert_eq!(&bytes[..5], &[0x0c, 0, 0, 0, 3]);
-        // The first field in name order is "actions".
-        assert_eq!(&bytes[5..13], b"\x07actions");
+        assert_eq!(&bytes[..5], &[0x0c, 0, 0, 0, 2]);
+        // The first field in name order is "deposits".
+        assert_eq!(&bytes[5..14], b"\x08deposits");
     }
 
     #[test]

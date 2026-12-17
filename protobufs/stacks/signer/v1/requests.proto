@@ -32,8 +32,8 @@ message StacksTransactionSignRequest {
     StxTransfer stx_transfer = 10;
     // A settlement contract deployment
     SettlementContractDeploy settlement_contract = 11;
-    // The `initialize` contract call of sbtc-settlement
-    InitializeSettlement initialize_settlement = 12;
+    // The `set-signers-utxo` contract call of sbtc-settlement
+    SetSignersUtxo set_signers_utxo = 12;
     // The `update-protocol-contract-wrapper` contract call
     UpdateProtocolContract update_protocol_contract = 13;
     // The `settle` contract call of sbtc-settlement
@@ -83,8 +83,8 @@ message SettlementContractDeploy {
   stacks.StacksAddress deployer = 3;
 }
 
-// The `initialize` contract call of sbtc-settlement.
-message InitializeSettlement {
+// The `set-signers-utxo` contract call of sbtc-settlement.
+message SetSignersUtxo {
   // The signers' UTXO that the first hidden-key sweep spends.
   bitcoin.OutPoint outpoint = 1;
   // The height of the bitcoin block that confirmed it.

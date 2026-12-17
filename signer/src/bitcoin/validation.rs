@@ -21,6 +21,7 @@ use crate::bitcoin::rpc::assess_mempool_sweep_transaction_fees;
 use crate::bitcoin::utxo::BitcoinSignerSet;
 use crate::bitcoin::utxo::DepositSigningKey;
 use crate::bitcoin::utxo::FeeAssessment;
+use crate::bitcoin::utxo::SettlementContext;
 use crate::bitcoin::utxo::SignerBtcState;
 use crate::bitcoin::utxo::SignerUtxoKeySet;
 use crate::context::Context;
@@ -386,13 +387,7 @@ impl BitcoinPreSignRequest {
                 custody::check_own_key(ctx, key_set, path.at_position(position)).await?;
             }
             signer_set.set_custody_output(positions[0].clone());
-            let mut context = custody::settlement_context(
-                ctx,
-                &btc_ctx.chain_tip,
-                height,
-                positions,
-                self.announcements.clone(),
-            )?;
+            let mut context = SettlementContext::new(height, positions, self.announcements.clone());
             // Each transaction's OP_RETURN says how many the package has.
             context.count = self.request_package.len();
             settlement = Some(context);

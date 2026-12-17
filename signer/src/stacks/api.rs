@@ -329,17 +329,17 @@ pub trait StacksInteract: Send + Sync {
     ) -> impl Future<Output = Result<Amount, Error>> + Send;
 
     /// Get the signers' UTXO stored in the `sbtc-settlement` contract
-    /// deployed by `deployer`, `None` before `initialize` or before the
-    /// contract is deployed.
+    /// deployed by `deployer`, `None` before `set-signers-utxo` or before
+    /// the contract is deployed.
     fn get_settlement_signers_utxo(
         &self,
         deployer: &StacksAddress,
     ) -> impl Future<Output = Result<Option<SettlementUtxo>, Error>> + Send;
 
     /// Get the expiry height of the `sbtc-settlement` contract deployed by
-    /// `deployer`: a withdrawal request whose deadline is at or before it
-    /// can be rejected. `None` before `initialize` or before the contract
-    /// is deployed.
+    /// `deployer`: a withdrawal request whose deadline is before it can be
+    /// rejected. `None` before `set-signers-utxo` or before the contract is
+    /// deployed.
     fn get_settlement_expiry_height(
         &self,
         deployer: &StacksAddress,

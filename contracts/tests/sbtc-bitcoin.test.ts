@@ -39,8 +39,9 @@ describe("hashing", () => {
     expect(rov(bitcoin.doubleSha256(input))).toEqual(sha256d(input));
   });
 
-  test("get-txid matches the genesis coinbase txid", () => {
-    expect(rov(bitcoin.getTxid(genesisCoinbase))).toEqual(genesisTxid);
+  test("reversing the double SHA-256 gives the genesis coinbase txid", () => {
+    const hash = rov(bitcoin.doubleSha256(genesisCoinbase));
+    expect(rov(bitcoin.reverseBuff32(hash))).toEqual(genesisTxid);
     expect(txidOf(genesisCoinbase)).toEqual(genesisTxid);
   });
 });

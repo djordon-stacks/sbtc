@@ -30,6 +30,7 @@ use crate::bitcoin::utxo;
 use crate::bitcoin::utxo::BitcoinSignerSet;
 use crate::bitcoin::utxo::DepositSigningKey;
 use crate::bitcoin::utxo::FeeAssessmentError;
+use crate::bitcoin::utxo::SettlementContext;
 use crate::bitcoin::utxo::SignatureCollector;
 use crate::bitcoin::utxo::SignerUtxoKeySet;
 use crate::bitcoin::utxo::UnsignedMockTransaction;
@@ -83,9 +84,9 @@ use crate::stacks::contracts::SmartContract;
 use crate::stacks::contracts::StacksTx;
 use crate::stacks::contracts::StxTransferV1;
 use crate::stacks::settlement;
-use crate::stacks::settlement::InitializeSettlement;
 use crate::stacks::settlement::RejectExpiredWithdrawal;
 use crate::stacks::settlement::SETTLEMENT_CONTRACTS;
+use crate::stacks::settlement::SetSignersUtxo;
 use crate::stacks::settlement::SettlementContractDeploy;
 use crate::stacks::settlement::UpdateProtocolContract;
 use crate::stacks::wallet::MultisigTx;
@@ -486,10 +487,10 @@ where
     ///
     /// The steps are: deploy the settlement contracts from the signers'
     /// wallet, complete everything swept before the activation height,
-    /// initialize `sbtc-settlement` at the signers' UTXO, and move the
-    /// deposit, withdrawal and governance roles. Each step waits for the
-    /// one before it to confirm, since the signers validate each against
-    /// the chain. Returns whether the hand-off is complete.
+    /// set the signers' UTXO in `sbtc-settlement`, and move the deposit
+    /// and withdrawal roles. Each step waits for the one before it to
+    /// confirm, since the signers validate each against the chain.
+    /// Returns whether the hand-off is complete.
     #[tracing::instrument(skip_all)]
     async fn coordinate_handoff(
         &mut self,
@@ -552,23 +553,24 @@ where
         };
 
         let contract_call = match step {
-            settlement::HandoffStep::Initialize => {
+            settlement::HandoffStep::SetSignersUtxo => {
                 // Everything swept before the hand-off must be completed
                 // through the old contracts first.
                 self.construct_and_sign_stacks_response_transactions(bitcoin_chain_tip, wallet)
                     .await?;
                 let utxo =
                     settlement::current_signers_utxo(&self.context, bitcoin_chain_tip).await?;
-                let call = InitializeSettlement {
+                let call = SetSignersUtxo {
                     utxo,
                     deployer: settlement_deployer,
                 };
-                ContractCall::InitializeSettlement(Box::new(call))
+                ContractCall::SetSignersUtxo(Box::new(call))
             }
             settlement::HandoffStep::MoveRole(role) => {
                 let call = UpdateProtocolContract {
                     role,
-                    contract: settlement::role_contract(role, &settlement_deployer),
+                    contract: settlement::role_contract(role, &settlement_deployer)
+                        .ok_or(Error::NoSettlementContractForRole(role))?,
                     deployer: config.deployer.clone(),
                 };
                 ContractCall::UpdateProtocolContract(Box::new(call))
@@ -578,9 +580,7 @@ where
         // Every signer runs these checks, so there is no point asking
         // them to sign until we pass them ourselves.
         let validation = match &contract_call {
-            ContractCall::InitializeSettlement(call) => {
-                call.validate(&self.context, &req_ctx).await
-            }
+            ContractCall::SetSignersUtxo(call) => call.validate(&self.context, &req_ctx).await,
             ContractCall::UpdateProtocolContract(call) => {
                 call.validate(&self.context, &req_ctx).await
             }
@@ -695,18 +695,13 @@ where
 
     /// Submit a rotation when the active DKG key, or after DKG is disabled the
     /// configured signer set, differs from the smart-contract registry.
-    ///
-    /// After the hand-off only `sbtc-settlement` can rotate the registry's
-    /// keys, so sweeps commit to the rotation instead.
+
     #[tracing::instrument(skip_all)]
     async fn check_and_submit_rotate_key_transaction(
         &mut self,
         bitcoin_chain_tip: &model::BitcoinBlockRef,
         wallet: &SignerWallet,
     ) -> Result<Option<StacksTxId>, Error> {
-        if self.context.state().settlement_active() {
-            return Ok(None);
-        }
         let current_signer_set_info = self.context.state().registry_signer_set_info();
         let current_aggregate_key = current_signer_set_info
             .as_ref()
@@ -2504,13 +2499,7 @@ where
             return Err(Error::CustodyAnnouncementOutpoint(state.utxo.outpoint));
         }
         state.op_return_version = OpReturnVersion::V3;
-        state.settlement = Some(custody::settlement_context(
-            &self.context,
-            &chain_tip.block_hash,
-            height,
-            positions,
-            announcements,
-        )?);
+        state.settlement = Some(SettlementContext::new(height, positions, announcements));
         Ok(state)
     }
 

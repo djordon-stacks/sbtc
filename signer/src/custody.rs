@@ -25,12 +25,10 @@ use sbtc::custody::CustodyKeyPath;
 use sbtc::custody::CustodyKeySet;
 use sbtc::custody::CustodySeed;
 use sbtc::custody::custody_public_key;
-use sbtc::settlement::KeyRotation;
 use sbtc::settlement::parse_op_return;
 use secp256k1::SECP256K1;
 
 use crate::bitcoin::BitcoinInteract as _;
-use crate::bitcoin::utxo::SettlementContext;
 use crate::context::Context;
 use crate::error::Error;
 use crate::keys::PrivateKey;
@@ -293,65 +291,14 @@ pub async fn recover_input_key<C: Context>(
 
 /// Return the signer set and threshold that lock the next signers' UTXO.
 ///
-/// These are the configured ones. They differ from the registry's during a
-/// rotation, when the sweep that locks the BTC to the new set also commits
-/// to the rotation.
+/// These are the configured ones. During a rotation they differ from the
+/// registry's until the `rotate-keys-wrapper` call confirms.
 pub fn custody_signer_set<C: Context>(ctx: &C) -> (BTreeSet<PublicKey>, u16) {
     let config = &ctx.config().signer;
     (
         config.bootstrap_signing_set.clone(),
         config.bootstrap_signatures_required,
     )
-}
-
-/// Return the rotation that a sweep built on `chain_tip` commits to: the
-/// configured signer set and threshold, when the registry holds others.
-///
-/// The registry key identifies the rotation by the chain tip, as v2
-/// rotations do.
-pub fn key_rotation<C: Context>(
-    ctx: &C,
-    chain_tip: &model::BitcoinBlockHash,
-) -> Option<KeyRotation> {
-    let (signer_set, signatures_required) = custody_signer_set(ctx);
-    let registry = ctx.state().registry_signer_set_info()?;
-    if registry.matches(&signer_set, signatures_required) {
-        return None;
-    }
-    Some(KeyRotation {
-        new_keys: signer_set.into_iter().map(Into::into).collect(),
-        signatures_required,
-        aggregate_key: model::RegistryKey::V2(*chain_tip).to_bytes(),
-    })
-}
-
-/// Return the settlement context of a sweep package built on `chain_tip`
-/// at `height`, from the key sets of its positions. Its count is 0 until
-/// the package is built.
-pub fn settlement_context<C: Context>(
-    ctx: &C,
-    chain_tip: &model::BitcoinBlockHash,
-    height: u64,
-    positions: Vec<CustodyKeySet>,
-    announcements: Vec<CustodyKeyAnnouncement>,
-) -> Result<SettlementContext, Error> {
-    let mut actions = ctx
-        .config()
-        .signer
-        .hidden_key_custody
-        .as_ref()
-        .map(|config| config.admin_actions.to_admin_actions())
-        .transpose()?
-        .unwrap_or_default();
-    actions.rotate_keys = key_rotation(ctx, chain_tip);
-    Ok(SettlementContext {
-        actions,
-        height,
-        positions,
-        position: 0,
-        count: 0,
-        announcements,
-    })
 }
 
 /// Sign a v3 sighash with this signer's key in the identified key set.
@@ -399,7 +346,6 @@ mod tests {
 
     use crate::config::HiddenKeyCustodyConfig;
     use crate::context::SignerState;
-    use crate::stacks::api::SignerSetInfo;
     use crate::storage::memory::SharedStore;
     use crate::testing::context::BuildContext as _;
     use crate::testing::context::ConfigureMockedClients as _;
@@ -465,7 +411,6 @@ mod tests {
                     custody_seed: seed(byte),
                     activation_height: 0u64.into(),
                     settlement_deployer: None,
-                    admin_actions: Default::default(),
                 });
             })
             .build()
@@ -748,39 +693,5 @@ mod tests {
         // With the row in place there is nothing to recover, and the
         // Bitcoin client is not asked again.
         recover_input_key(&ctx, &utxo, &key_set).await.unwrap();
-    }
-
-    /// Sweeps commit to the configured signer set while the registry holds
-    /// another, and to no rotation once it holds the configured one.
-    #[test]
-    fn sweeps_commit_to_a_rotation_until_the_registry_has_it() {
-        let ctx = context(1);
-        let (configured, threshold) = custody_signer_set(&ctx);
-        let chain_tip = model::BitcoinBlockHash::from([7; 32]);
-
-        ctx.state().update_registry_signer_set_info(SignerSetInfo {
-            aggregate_key: model::RegistryKey::V2([6; 32].into()),
-            signer_set: signer_set(&[1, 2, 3]),
-            signatures_required: 2,
-        });
-        let rotation = key_rotation(&ctx, &chain_tip).unwrap();
-        let expected: Vec<secp256k1::PublicKey> =
-            configured.iter().copied().map(Into::into).collect();
-        assert_eq!(rotation.new_keys, expected);
-        assert_eq!(rotation.signatures_required, threshold);
-        assert_eq!(
-            rotation.aggregate_key,
-            model::RegistryKey::V2(chain_tip).to_bytes()
-        );
-
-        let context = settlement_context(&ctx, &chain_tip, HEIGHT, Vec::new(), Vec::new()).unwrap();
-        assert_eq!(context.actions.rotate_keys, Some(rotation));
-
-        ctx.state().update_registry_signer_set_info(SignerSetInfo {
-            aggregate_key: model::RegistryKey::V2([6; 32].into()),
-            signer_set: configured,
-            signatures_required: threshold,
-        });
-        assert_eq!(key_rotation(&ctx, &chain_tip), None);
     }
 }

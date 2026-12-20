@@ -1,6 +1,5 @@
-use std::collections::BTreeSet;
-
 use libp2p::PeerId;
+use sbtc::signer_utxo_keys::BitcoinSignerKeySet;
 
 use crate::{
     error::Error,
@@ -18,22 +17,19 @@ use crate::{
 use super::{SharedStore, store::InMemoryTransaction};
 
 impl DbWrite for SharedStore {
-    async fn write_custody_key_set(
-        &self,
-        key_set: &sbtc::custody::CustodyKeySet,
-    ) -> Result<(), Error> {
-        let key_set_id = model::KeySetId::from_custody_key_set(key_set);
+    async fn write_signer_utxo_key_set(&self, key_set: &BitcoinSignerKeySet) -> Result<(), Error> {
+        let key_set_id = model::KeySetId::from_signer_utxo_key_set(key_set);
         let mut store = self.lock().await;
         store.version += 1;
-        store
-            .custody_key_sets
-            .entry(key_set_id)
-            .or_insert_with(|| key_set.clone());
         let row = model::SignerKeySet {
             key_set_id,
             version: model::KeySetVersion::V3,
             script_pubkey: key_set.script_pubkey().into(),
-            public_keys: BTreeSet::new(),
+            public_keys: key_set
+                .public_keys()
+                .iter()
+                .map(PublicKeyXOnly::from)
+                .collect(),
             signatures_required: key_set.signatures_required(),
         };
         store
@@ -43,28 +39,6 @@ impl DbWrite for SharedStore {
         Ok(())
     }
 
-    async fn write_custody_key(&self, key: &model::CustodyKey) -> Result<(), Error> {
-        let mut store = self.lock().await;
-        store.version += 1;
-        store
-            .custody_keys
-            .entry(key.public_key)
-            .or_insert_with(|| key.clone());
-        Ok(())
-    }
-
-    async fn write_sweep_settlement(
-        &self,
-        settlement: &model::SweepSettlement,
-    ) -> Result<(), Error> {
-        let mut store = self.lock().await;
-        store.version += 1;
-        store
-            .sweep_settlements
-            .entry(settlement.txid)
-            .or_insert_with(|| settlement.clone());
-        Ok(())
-    }
     async fn write_signer_key_set(&self, key_set: &model::SignerKeySet) -> Result<(), Error> {
         let mut store = self.lock().await;
         store.version += 1;
@@ -498,23 +472,10 @@ impl DbWrite for SharedStore {
 }
 
 impl DbWrite for InMemoryTransaction {
-    async fn write_custody_key_set(
-        &self,
-        key_set: &sbtc::custody::CustodyKeySet,
-    ) -> Result<(), Error> {
-        self.store.write_custody_key_set(key_set).await
+    async fn write_signer_utxo_key_set(&self, key_set: &BitcoinSignerKeySet) -> Result<(), Error> {
+        self.store.write_signer_utxo_key_set(key_set).await
     }
 
-    async fn write_custody_key(&self, key: &model::CustodyKey) -> Result<(), Error> {
-        self.store.write_custody_key(key).await
-    }
-
-    async fn write_sweep_settlement(
-        &self,
-        settlement: &model::SweepSettlement,
-    ) -> Result<(), Error> {
-        self.store.write_sweep_settlement(settlement).await
-    }
     async fn write_signer_key_set(&self, key_set: &model::SignerKeySet) -> Result<(), Error> {
         self.store.write_signer_key_set(key_set).await
     }

@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::collections::HashSet;
 
 use bitcoin::OutPoint;
+use sbtc::signer_utxo_keys::BitcoinSignerKeySet;
 
 use crate::{
     DEPOSIT_LOCKTIME_BLOCK_BUFFER, MAX_MEMPOOL_PACKAGE_TX_COUNT, MAX_REORG_BLOCK_COUNT,
@@ -99,8 +100,8 @@ struct PgSignerUtxo {
     signer_public_keys: Vec<PublicKeyXOnly>,
     #[sqlx(try_from = "i32")]
     signatures_required: u16,
-    /// The signing script of a v3 key set, and `None` otherwise.
-    signing_script: Option<Vec<u8>>,
+    /// The output script to verify a reconstructed v3 key set.
+    script_pubkey: model::ScriptPubKey,
 }
 
 impl TryFrom<PgSignerUtxo> for SignerUtxo {
@@ -119,10 +120,17 @@ impl TryFrom<PgSignerUtxo> for SignerUtxo {
                 SignerUtxoKeySet::V2(key_set)
             }
             model::KeySetId::V3(_) => {
-                let script = pg_txo.signing_script.ok_or(Error::MissingSignerUtxo)?;
-                let key_set =
-                    sbtc::custody::CustodyKeySet::parse(&bitcoin::ScriptBuf::from_bytes(script))?;
-                SignerUtxoKeySet::V3(key_set)
+                let row = model::SignerKeySet {
+                    key_set_id: pg_txo.key_set_id,
+                    version: model::KeySetVersion::V3,
+                    script_pubkey: pg_txo.script_pubkey.clone(),
+                    public_keys: pg_txo.signer_public_keys.iter().copied().collect(),
+                    signatures_required: pg_txo.signatures_required,
+                };
+                SignerUtxoKeySet::V3(
+                    row.bitcoin_signer_key_set()?
+                        .ok_or(Error::MissingSignerUtxo)?,
+                )
             }
         };
         Ok(SignerUtxo {
@@ -143,7 +151,8 @@ struct PgSignerKeySet {
     /// The scriptPubKey that locks funds to this key set.
     script_pubkey: model::ScriptPubKey,
     /// The public keys of the key set's members. These are identity keys
-    /// for v1 key sets and derived keys for v2 key sets.
+    /// for v1 key sets, derived keys for v2 key sets, and script keys
+    /// for v3 key sets.
     signer_public_keys: Vec<PublicKeyXOnly>,
     /// The number of signatures needed to spend funds locked to this key
     /// set.
@@ -184,10 +193,81 @@ impl From<PgSignerKeySet> for model::SignerKeySet {
     }
 }
 
+/// The fields needed to reconstruct a v3 key set from signer_key_sets.
+#[derive(sqlx::FromRow)]
+struct PgV3KeySet {
+    signer_public_keys: Vec<PublicKeyXOnly>,
+    #[sqlx(try_from = "i32")]
+    signatures_required: u16,
+    script_pubkey: model::ScriptPubKey,
+}
+
 /// Read-accessors to the Postgres database.
 pub struct PgRead;
 
 impl PgRead {
+    pub async fn get_signer_utxo_key_set<'e, E>(
+        executor: &'e mut E,
+        key_set_id: &model::KeySetId,
+    ) -> Result<Option<BitcoinSignerKeySet>, Error>
+    where
+        &'e mut E: sqlx::PgExecutor<'e>,
+    {
+        let row = sqlx::query_as::<_, PgV3KeySet>(
+            "SELECT signer_public_keys, signatures_required, script_pubkey \
+             FROM sbtc_signer.signer_key_sets \
+             WHERE key_set_id = $1 AND script_version = 'v3'",
+        )
+        .bind(key_set_id)
+        .fetch_optional(executor)
+        .await
+        .map_err(Error::SqlxQuery)?;
+        row.map(|row| {
+            model::SignerKeySet {
+                key_set_id: *key_set_id,
+                version: model::KeySetVersion::V3,
+                script_pubkey: row.script_pubkey,
+                public_keys: row.signer_public_keys.into_iter().collect(),
+                signatures_required: row.signatures_required,
+            }
+            .bitcoin_signer_key_set()
+        })
+        .transpose()
+        .map(|result| result.flatten())
+    }
+
+    pub async fn get_canonical_sweep_spending<'e, E>(
+        executor: &'e mut E,
+        chain_tip: &model::BitcoinBlockHash,
+        min_height: model::BitcoinBlockHeight,
+        prevout: &OutPoint,
+    ) -> Result<Option<model::BitcoinTxRef>, Error>
+    where
+        &'e mut E: sqlx::PgExecutor<'e>,
+    {
+        sqlx::query_as::<_, model::BitcoinTxRef>(
+            r#"
+            SELECT bt.txid, bt.block_hash
+            FROM sbtc_signer.bitcoin_tx_inputs AS input
+            JOIN sbtc_signer.bitcoin_transactions AS bt
+              ON bt.txid = input.txid
+            JOIN bitcoin_blockchain_until($1, $2) AS canonical
+              ON canonical.block_hash = bt.block_hash
+            WHERE input.prevout_txid = $3
+              AND input.prevout_output_index = $4
+            ORDER BY canonical.block_height ASC, bt.txid ASC
+            LIMIT 1
+            "#,
+        )
+        .bind(chain_tip)
+        .bind(i64::try_from(min_height).map_err(Error::ConversionDatabaseInt)?)
+        .bind(model::BitcoinTxId::from(prevout.txid))
+        .bind(i32::try_from(prevout.vout).map_err(Error::ConversionDatabaseInt)?)
+        .fetch_optional(executor)
+        .await
+        .map_err(Error::SqlxQuery)
+    }
+
     /// Return the earliest confirmed sweep height at or above
     /// `min_block_height`, excluding sweeps in the withdrawal's approved
     /// packages and sweeps this signer saw confirmed on any fork below
@@ -282,12 +362,11 @@ impl PgRead {
               , sks.key_set_id
               , sks.signer_public_keys
               , sks.signatures_required
-              , cks.signing_script
+              , sks.script_pubkey
             FROM sbtc_signer.bitcoin_tx_outputs AS bo
             JOIN sbtc_signer.bitcoin_transactions AS bt USING (txid)
             JOIN bitcoin_blockchain AS bb USING (block_hash)
             JOIN sbtc_signer.signer_key_sets AS sks USING (script_pubkey)
-            LEFT JOIN sbtc_signer.custody_key_sets AS cks USING (key_set_id)
             LEFT JOIN confirmed_sweeps AS cs
               ON cs.prevout_txid = bo.txid
               AND cs.prevout_output_index = bo.output_index
@@ -1699,7 +1778,7 @@ impl PgRead {
             FROM requests wr
 
             -- Return a row for each signer vote.
-            JOIN sbtc_signer.withdrawal_signers signers ON
+            LEFT JOIN sbtc_signer.withdrawal_signers signers ON
                 wr.request_id = signers.request_id
                 AND wr.block_hash = signers.block_hash
                 AND signers.is_accepted = TRUE
@@ -1728,7 +1807,7 @@ impl PgRead {
 
             HAVING
                 -- Ensure there are enough 'yes' votes.
-                COUNT(wr.request_id) >= $4
+                COUNT(signers.signer_pub_key) >= $4
                 -- Ensure there are no confirmed sweep transactions.
                 AND COUNT(canonical_sweep.block_hash) = 0
                 -- Ensure there are no confirmed reject contract-calls.
@@ -2940,25 +3019,26 @@ impl PgRead {
 }
 
 impl DbRead for PgStore {
-    async fn get_custody_key(
-        &self,
-        public_key: &PublicKey,
-    ) -> Result<Option<model::CustodyKey>, Error> {
-        PgRead::get_custody_key(self.get_connection().await?.as_mut(), public_key).await
-    }
-
-    async fn get_custody_key_set(
+    async fn get_signer_utxo_key_set(
         &self,
         key_set_id: &model::KeySetId,
-    ) -> Result<Option<sbtc::custody::CustodyKeySet>, Error> {
-        PgRead::get_custody_key_set(self.get_connection().await?.as_mut(), key_set_id).await
+    ) -> Result<Option<BitcoinSignerKeySet>, Error> {
+        PgRead::get_signer_utxo_key_set(self.get_connection().await?.as_mut(), key_set_id).await
     }
 
-    async fn get_sweep_settlements_spending(
+    async fn get_canonical_sweep_spending(
         &self,
+        chain_tip: &model::BitcoinBlockHash,
+        min_height: BitcoinBlockHeight,
         prevout: &bitcoin::OutPoint,
-    ) -> Result<Vec<model::SweepSettlement>, Error> {
-        PgRead::get_sweep_settlements_spending(self.get_connection().await?.as_mut(), prevout).await
+    ) -> Result<Option<model::BitcoinTxRef>, Error> {
+        PgRead::get_canonical_sweep_spending(
+            self.get_connection().await?.as_mut(),
+            chain_tip,
+            min_height,
+            prevout,
+        )
+        .await
     }
     async fn get_bitcoin_block(
         &self,
@@ -3452,25 +3532,26 @@ impl DbRead for PgStore {
 }
 
 impl DbRead for PgTransaction<'_> {
-    async fn get_custody_key(
-        &self,
-        public_key: &PublicKey,
-    ) -> Result<Option<model::CustodyKey>, Error> {
-        PgRead::get_custody_key(self.tx.lock().await.as_mut(), public_key).await
-    }
-
-    async fn get_custody_key_set(
+    async fn get_signer_utxo_key_set(
         &self,
         key_set_id: &model::KeySetId,
-    ) -> Result<Option<sbtc::custody::CustodyKeySet>, Error> {
-        PgRead::get_custody_key_set(self.tx.lock().await.as_mut(), key_set_id).await
+    ) -> Result<Option<BitcoinSignerKeySet>, Error> {
+        PgRead::get_signer_utxo_key_set(self.tx.lock().await.as_mut(), key_set_id).await
     }
 
-    async fn get_sweep_settlements_spending(
+    async fn get_canonical_sweep_spending(
         &self,
+        chain_tip: &model::BitcoinBlockHash,
+        min_height: BitcoinBlockHeight,
         prevout: &bitcoin::OutPoint,
-    ) -> Result<Vec<model::SweepSettlement>, Error> {
-        PgRead::get_sweep_settlements_spending(self.tx.lock().await.as_mut(), prevout).await
+    ) -> Result<Option<model::BitcoinTxRef>, Error> {
+        PgRead::get_canonical_sweep_spending(
+            self.tx.lock().await.as_mut(),
+            chain_tip,
+            min_height,
+            prevout,
+        )
+        .await
     }
     async fn get_bitcoin_block(
         &self,

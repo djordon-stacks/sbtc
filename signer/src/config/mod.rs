@@ -5,6 +5,7 @@ use config::Environment;
 use config::File;
 use libp2p::Multiaddr;
 use libp2p::multiaddr::Protocol;
+use sbtc::signer_utxo_keys::SignerKeySeed;
 use serde::Deserialize;
 use stacks_common::types::chainstate::StacksAddress;
 use std::collections::BTreeSet;
@@ -19,13 +20,13 @@ use sbtc::SignerKeySet;
 use crate::DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX;
 use crate::bitcoin::op_return::OpReturnVersion;
 use crate::config::error::SignerConfigError;
-use crate::config::serialization::custody_seed_deserializer;
 use crate::config::serialization::duration_milliseconds_deserializer;
 use crate::config::serialization::duration_seconds_deserializer;
 use crate::config::serialization::p2p_multiaddr_deserializer_vec;
 use crate::config::serialization::parse_optional_stacks_address;
 use crate::config::serialization::parse_stacks_address;
 use crate::config::serialization::private_key_deserializer;
+use crate::config::serialization::signer_key_seed_deserializer;
 use crate::config::serialization::url_deserializer_single;
 use crate::config::serialization::url_deserializer_vec;
 use crate::error::Error;
@@ -406,16 +407,16 @@ impl Validatable for EmilyClientConfig {
     }
 }
 
-/// Configuration for hidden-key custody.
+/// Configuration for signer UTXO rotation.
 ///
 /// See `contracts/SETTLEMENT.md`.
 #[derive(Deserialize, Clone, Debug)]
-pub struct HiddenKeyCustodyConfig {
+pub struct SignerKeyRotationConfig {
     /// The 32-byte secret seed, hex encoded, that this signer derives its
-    /// custody keys from. It must be generated independently of the
+    /// signer UTXO keys from. It must be generated independently of the
     /// signer's private key and backed up separately.
-    #[serde(deserialize_with = "custody_seed_deserializer")]
-    pub custody_seed: sbtc::custody::CustodySeed,
+    #[serde(deserialize_with = "signer_key_seed_deserializer")]
+    pub signer_key_seed: SignerKeySeed,
     /// The Bitcoin height from which the signers deploy the settlement
     /// contracts and hand the protocol over to them.
     pub activation_height: BitcoinBlockHeight,
@@ -429,9 +430,9 @@ pub struct HiddenKeyCustodyConfig {
 /// Signer-specific configuration
 #[derive(Deserialize, Clone, Debug)]
 pub struct SignerConfig {
-    /// Hidden-key custody, disabled when absent.
+    /// Signer UTXO rotation, disabled when absent.
     #[serde(default)]
-    pub hidden_key_custody: Option<HiddenKeyCustodyConfig>,
+    pub signer_key_rotation: Option<SignerKeyRotationConfig>,
     /// Activation height for v2 signer UTXOs.
     #[serde(default)]
     pub v2_signing_block_height: Option<BitcoinBlockHeight>,
@@ -642,15 +643,15 @@ impl SignerConfig {
 
     /// Return whether the signers should hand the protocol over to the
     /// settlement contracts at this height.
-    pub fn is_hidden_key_custody_active(&self, block_height: BitcoinBlockHeight) -> bool {
-        self.hidden_key_custody
+    pub fn is_signer_key_rotation_active(&self, block_height: BitcoinBlockHeight) -> bool {
+        self.signer_key_rotation
             .as_ref()
             .is_some_and(|config| block_height >= config.activation_height)
     }
 
     /// The address that deploys the settlement contracts.
     pub fn settlement_deployer(&self) -> StacksAddress {
-        self.hidden_key_custody
+        self.signer_key_rotation
             .as_ref()
             .and_then(|config| config.settlement_deployer.clone())
             .unwrap_or_else(|| self.deployer.clone())
@@ -1607,6 +1608,30 @@ mod tests {
         assert_eq!(
             settings.signer.dkg_disable_block_height(),
             BitcoinBlockHeight::from(300_u64)
+        );
+    }
+
+    /// Signer UTXO rotation starts at its configured Bitcoin height.
+    #[test]
+    fn signer_key_rotation_activation_is_height_gated() {
+        clear_env();
+        let mut settings = Settings::new_from_default_config().unwrap();
+        assert!(
+            !settings
+                .signer
+                .is_signer_key_rotation_active(100_u64.into())
+        );
+
+        settings.signer.signer_key_rotation = Some(SignerKeyRotationConfig {
+            signer_key_seed: [1_u8; 32].into(),
+            activation_height: 100_u64.into(),
+            settlement_deployer: None,
+        });
+        assert!(!settings.signer.is_signer_key_rotation_active(99_u64.into()));
+        assert!(
+            settings
+                .signer
+                .is_signer_key_rotation_active(100_u64.into())
         );
     }
 

@@ -722,9 +722,9 @@ impl<C: Context, B> BlockObserver<C, B> {
         tracing::info!("updating the signer state with the current signer set");
         self.set_signer_set_info().await?;
 
-        // Sweeps are hidden-key sweeps once sbtc-settlement holds a
+        // Sweeps are v3 sweeps once sbtc-settlement holds a
         // signers' UTXO. A failed read keeps the last known state, so they
-        // stay hidden-key sweeps, and a stale UTXO or expiry height only
+        // stay v3 sweeps, and a stale UTXO or expiry height only
         // makes settle and reject calls that the signers or the contract
         // refuse.
         if let Err(error) = refresh_settlement_state(&self.context).await {

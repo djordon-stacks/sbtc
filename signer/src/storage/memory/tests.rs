@@ -1,10 +1,14 @@
 use crate::error::Error;
 use crate::storage::memory::MemoryStoreError;
 use crate::storage::memory::store::Store;
+use crate::storage::model::KeySetId;
 use crate::storage::{DbRead as _, DbWrite as _, Transactable as _, TransactionHandle as _};
 use crate::testing::blocks::{BitcoinChain, StacksChain};
 
 use assert_matches::assert_matches;
+use sbtc::signer_utxo_keys::BitcoinSignerKeySet;
+use secp256k1::SECP256K1;
+use secp256k1::SecretKey;
 use test_log::test;
 
 /// Check that the in-memory withdrawal-finality query requires a three-block
@@ -16,6 +20,79 @@ async fn withdrawal_finality_height_is_an_exclusive_canonical_bound() {
         &store,
     )
     .await;
+}
+
+#[tokio::test]
+async fn v3_key_set_uses_the_existing_signer_key_set_store() {
+    let store = Store::new_shared();
+    let keys = [1_u8, 2, 3].map(|byte| {
+        let secret = SecretKey::from_slice(&[byte; 32]).unwrap();
+        secret.x_only_public_key(SECP256K1).0
+    });
+    let key_set = BitcoinSignerKeySet::new(keys, 2).unwrap();
+    let id = KeySetId::from_signer_utxo_key_set(&key_set);
+    store.write_signer_utxo_key_set(&key_set).await.unwrap();
+    assert_eq!(
+        store.get_signer_utxo_key_set(&id).await.unwrap(),
+        Some(key_set.clone())
+    );
+    let stored = store.get_signer_key_set(&id).await.unwrap().unwrap();
+    assert_eq!(stored.public_keys.len(), 3);
+    assert_eq!(stored.bitcoin_signer_key_set().unwrap(), Some(key_set));
+}
+
+#[tokio::test]
+async fn canonical_sweep_spend_follows_the_selected_fork() {
+    use bitcoin::OutPoint;
+    use bitcoin::ScriptBuf;
+    use bitcoin::Txid;
+    use bitcoin::hashes::Hash as _;
+
+    use crate::storage::model;
+
+    let store = Store::new_shared();
+    let root = BitcoinChain::default().first_block().clone();
+    let left = root.new_child();
+    let right = root.new_child();
+    let prevout = OutPoint::new(Txid::from_byte_array([1; 32]), 0);
+    for block in [&root, &left, &right] {
+        store.write_bitcoin_block(block).await.unwrap();
+    }
+    for (byte, block) in [(2_u8, &left), (3, &right)] {
+        let txid = model::BitcoinTxId::from(Txid::from_byte_array([byte; 32]));
+        store
+            .write_bitcoin_transaction(&model::BitcoinTxRef {
+                txid,
+                block_hash: block.block_hash,
+            })
+            .await
+            .unwrap();
+        store
+            .write_tx_prevout(&model::TxPrevout {
+                txid,
+                prevout_txid: prevout.txid.into(),
+                prevout_output_index: prevout.vout,
+                script_pubkey: ScriptBuf::new().into(),
+                amount: 1,
+                prevout_type: model::TxPrevoutType::SignersInput,
+            })
+            .await
+            .unwrap();
+    }
+
+    let left_sweep = store
+        .get_canonical_sweep_spending(&left.block_hash, root.block_height, &prevout)
+        .await
+        .unwrap()
+        .unwrap();
+    let right_sweep = store
+        .get_canonical_sweep_spending(&right.block_hash, root.block_height, &prevout)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(left_sweep.block_hash, left.block_hash);
+    assert_eq!(right_sweep.block_hash, right.block_hash);
+    assert_ne!(left_sweep.txid, right_sweep.txid);
 }
 
 #[tokio::test]

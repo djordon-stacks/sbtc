@@ -22,9 +22,11 @@ use crate::context::SbtcLimits;
 use crate::keys::PrivateKey;
 use crate::stacks::api::GetNodeInfoResponse;
 use crate::stacks::api::GetTenureInfoResponse;
+use crate::stacks::api::PoxResponse;
 use crate::stacks::api::SignerSetInfo;
 use crate::stacks::api::StacksEpochStatus;
 use crate::stacks::api::TenureBlockHeaders;
+use crate::stacks::settlement::FirstScreenedRequest;
 use crate::stacks::wallet::SignerWallet;
 use crate::storage::Transactable;
 use crate::storage::model::ConsensusHash;
@@ -554,6 +556,10 @@ impl StacksInteract for WrappedMockStacksInteract {
             .await
     }
 
+    async fn get_pox_info(&self) -> Result<PoxResponse, Error> {
+        self.inner.lock().await.get_pox_info().await
+    }
+
     async fn get_epoch_status(&self) -> Result<StacksEpochStatus, Error> {
         self.inner.lock().await.get_epoch_status().await
     }
@@ -598,6 +604,21 @@ impl StacksInteract for WrappedMockStacksInteract {
             .await
             .get_settlement_expiry_height(deployer)
             .await
+    }
+
+    async fn get_first_screened_request(
+        &self,
+        deployer: &StacksAddress,
+    ) -> Result<Option<FirstScreenedRequest>, Error> {
+        self.inner
+            .lock()
+            .await
+            .get_first_screened_request(deployer)
+            .await
+    }
+
+    async fn get_key_set_count(&self, deployer: &StacksAddress) -> Result<u64, Error> {
+        self.inner.lock().await.get_key_set_count(deployer).await
     }
 
     async fn get_active_protocol(

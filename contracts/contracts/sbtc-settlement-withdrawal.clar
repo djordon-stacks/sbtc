@@ -38,9 +38,15 @@
 (define-constant ERR_WITHDRAWAL_NOT_AFTER_REQUEST (err u512))
 ;; The withdrawal request has not passed its deadline
 (define-constant ERR_NOT_EXPIRED (err u514))
+;; The requested Bitcoin recipient is on the current blocklist
+(define-constant ERR_BLOCKED_RECIPIENT (err u515))
+;; The caller cannot update the withdrawal blocklist
+(define-constant ERR_BLOCKLIST_CALLER (err u516))
+;; The submitted Bitcoin height is older than the last update or in the future
+(define-constant ERR_BLOCKLIST_HEIGHT (err u517))
 
 ;; Maximum value of an address version as a uint
-(define-constant MAX_ADDRESS_VERSION u6)
+(define-constant MAX_ADDRESS_VERSION u7)
 ;; Maximum value of an address version that has a 20-byte hashbytes
 ;; (0x00, 0x01, 0x02, 0x03, and 0x04 have 20-byte hashbytes)
 (define-constant MAX_ADDRESS_VERSION_BUFF_20 u4)
@@ -81,6 +87,158 @@
 	INITIAL_SWEEP_FEE INITIAL_SWEEP_FEE INITIAL_SWEEP_FEE
 ))
 (define-data-var min-max-fee uint INITIAL_SWEEP_FEE)
+
+;; The blocklist is a doubly linked list so signers can enumerate it in
+;; pages at a single Stacks block ID. Map membership is the withdrawal check.
+(define-data-var blocked-recipients-head
+	(optional { version: (buff 1), hashbytes: (buff 32) }) none)
+(define-data-var blocked-recipients-tail
+	(optional { version: (buff 1), hashbytes: (buff 32) }) none)
+(define-map blocked-recipients
+	{ version: (buff 1), hashbytes: (buff 32) }
+	{
+		prev: (optional { version: (buff 1), hashbytes: (buff 32) }),
+		next: (optional { version: (buff 1), hashbytes: (buff 32) }),
+	})
+;; Bitcoin height through which the signer set last reconciled the list.
+;; A call with no additions or removals still advances this height. It is
+;; zero until the first reconciliation.
+(define-data-var blocklist-bitcoin-height uint u0)
+
+;; The first request made after the first blocklist reconciliation, and
+;; the Bitcoin height it was made at. The blocklist screens this request
+;; and every later one, so the signers do not vote on them.
+(define-data-var first-screened-request
+	(optional { request-id: uint, bitcoin-height: uint }) none)
+
+;; Bound each read-only page to 100 recipients.
+(define-constant BLOCKLIST_READ_TICKS (list
+	true true true true true true true true true true
+	true true true true true true true true true true
+	true true true true true true true true true true
+	true true true true true true true true true true
+	true true true true true true true true true true
+	true true true true true true true true true true
+	true true true true true true true true true true
+	true true true true true true true true true true
+	true true true true true true true true true true
+	true true true true true true true true true true
+))
+
+(define-read-only (is-blocked-recipient (recipient { version: (buff 1), hashbytes: (buff 32) }))
+	(is-some (map-get? blocked-recipients recipient))
+)
+
+(define-read-only (get-blocklist-bitcoin-height)
+	(var-get blocklist-bitcoin-height)
+)
+
+(define-read-only (get-first-screened-request)
+	(var-get first-screened-request)
+)
+
+;; The cursor is the first unvisited recipient returned by the previous
+;; page. Pass none to start at the head. Read every page at the same
+;; Stacks block ID to obtain one consistent snapshot.
+(define-read-only (get-blocked-recipients
+		(cursor (optional { version: (buff 1), hashbytes: (buff 32) })))
+	(let (
+			(start (match cursor
+				recipient (some recipient)
+				(var-get blocked-recipients-head)))
+			(page (fold blocked-recipients-page-step BLOCKLIST_READ_TICKS {
+				node: start,
+				recipients: (list),
+			}))
+		)
+		(ok {
+			recipients: (get recipients page),
+			next: (get node page),
+		})
+	)
+)
+
+(define-private (blocked-recipients-page-step
+		(tick_ bool)
+		(page {
+			node: (optional { version: (buff 1), hashbytes: (buff 32) }),
+			recipients: (list 100 { version: (buff 1), hashbytes: (buff 32) }),
+		}))
+	(match (get node page)
+		recipient
+		(match (map-get? blocked-recipients recipient)
+			links (merge page {
+				node: (get next links),
+				recipients: (default-to (get recipients page)
+					(as-max-len? (append (get recipients page) recipient) u100)),
+			})
+			(merge page { node: none }))
+		page)
+)
+
+;; Reconcile the blocklist through bitcoin-height. Removals run before
+;; additions, so an address present in both inputs ends up blocked.
+;; Duplicate additions and removals are harmless, including retries.
+(define-public (update-blocked-recipients
+		(additions (list 1000 { version: (buff 1), hashbytes: (buff 32) }))
+		(removals (list 1000 { version: (buff 1), hashbytes: (buff 32) }))
+		(bitcoin-height uint))
+	(begin
+		(asserts! (is-eq tx-sender (contract-call? .sbtc-registry get-current-signer-principal))
+			ERR_BLOCKLIST_CALLER)
+		(asserts! (and
+			(> bitcoin-height u0)
+			(>= bitcoin-height (var-get blocklist-bitcoin-height))
+			(<= bitcoin-height burn-block-height))
+			ERR_BLOCKLIST_HEIGHT)
+		(fold remove-blocked-recipient removals true)
+		(fold add-blocked-recipient additions true)
+		(var-set blocklist-bitcoin-height bitcoin-height)
+		(ok true)
+	)
+)
+
+;; Append only when absent. A live tail always has a map entry.
+(define-private (add-blocked-recipient
+		(recipient { version: (buff 1), hashbytes: (buff 32) })
+		(done bool))
+	(if (is-some (map-get? blocked-recipients recipient))
+		done
+		(let ((old-tail (var-get blocked-recipients-tail)))
+			(map-set blocked-recipients recipient { prev: old-tail, next: none })
+			(match old-tail
+				tail (match (map-get? blocked-recipients tail)
+					links (map-set blocked-recipients tail
+						(merge links { next: (some recipient) }))
+					false)
+				(var-set blocked-recipients-head (some recipient)))
+			(var-set blocked-recipients-tail (some recipient))
+		)
+	)
+)
+
+;; Splice a present recipient out, updating its neighbors or head/tail.
+(define-private (remove-blocked-recipient
+		(recipient { version: (buff 1), hashbytes: (buff 32) })
+		(done bool))
+	(match (map-get? blocked-recipients recipient)
+		links (begin
+			(match (get prev links)
+				previous (match (map-get? blocked-recipients previous)
+					previous-links (map-set blocked-recipients previous
+						(merge previous-links { next: (get next links) }))
+					false)
+				(var-set blocked-recipients-head (get next links)))
+			(match (get next links)
+				following (match (map-get? blocked-recipients following)
+					following-links (map-set blocked-recipients following
+						(merge following-links { prev: (get prev links) }))
+					false)
+				(var-set blocked-recipients-tail (get prev links)))
+			(map-delete blocked-recipients recipient)
+		)
+		done)
+)
 
 ;; The pending requests made through this contract, as a doubly linked
 ;; list from the oldest to the newest. Each entry holds the request's
@@ -131,6 +289,7 @@
 ;; version == 0x04 and (len hashbytes) == 20 => P2WPKH
 ;; version == 0x05 and (len hashbytes) == 32 => P2WSH
 ;; version == 0x06 and (len hashbytes) == 32 => P2TR
+;; version == 0x07 and (len hashbytes) == 32 => P2MR
 ;; ```
 ;; Also see <https://docs.stacks.co/clarity/functions#get-burn-block-info>
 ;;
@@ -202,6 +361,12 @@
 ;;
 ;; To specify this address type in the recipient, the `version` is 0x06 and
 ;; the `hashbytes` is the "tweaked" public key.
+;;
+;; ### P2MR
+;;
+;; Pay-to-merkle-root (BIP 360) uses a 32-byte Merkle root as a version 2
+;; witness program. To specify it, the `version` is 0x07 and `hashbytes`
+;; is the Merkle root.
 (define-public (initiate-withdrawal-request (amount uint)
 											(recipient { version: (buff 1), hashbytes: (buff 32) })
 											(max-fee uint)
@@ -211,6 +376,7 @@
 
 		;; Validate the recipient address
 		(try! (validate-recipient recipient))
+		(asserts! (not (is-blocked-recipient recipient)) ERR_BLOCKED_RECIPIENT)
 
 		(asserts! (>= amount (get-min-amount (get version recipient))) ERR_DUST_LIMIT)
 		(asserts! (>= max-fee (var-get min-max-fee)) ERR_MAX_FEE_TOO_LOW)
@@ -220,6 +386,10 @@
 				(request-id (try! (contract-call? .sbtc-registry create-withdrawal-request amount max-fee tx-sender recipient burn-block-height)))
 			)
 			(map-set request-stacks-heights request-id stacks-block-height)
+			(and (is-none (var-get first-screened-request))
+				(> (var-get blocklist-bitcoin-height) u0)
+				(var-set first-screened-request
+					(some { request-id: request-id, bitcoin-height: burn-block-height })))
 			(link-pending request-id {
 				amount: amount,
 				max-fee: max-fee,
@@ -334,7 +504,7 @@
 			(if (is-eq version 0x04)
 				;; P2WPKH
 				u294
-				;; P2WSH and P2TR
+				;; P2WSH, P2TR, and P2MR
 				u330
 			)
 		)
@@ -368,6 +538,7 @@
 ;; 0x04             => 00 14 <20 bytes>           (P2WPKH)
 ;; 0x05             => 00 20 <32 bytes>           (P2WSH)
 ;; 0x06             => 51 20 <32 bytes>           (P2TR)
+;; 0x07             => 52 20 <32 bytes>           (P2MR)
 ;; ```
 ;;
 ;; Returns none for any other version, or when the length of `hashbytes`
@@ -391,8 +562,10 @@
 			(some (concat 0x0020 hashbytes))
 		(if (and (is-eq version 0x06) has-32-bytes)
 			(some (concat 0x5120 hashbytes))
+		(if (and (is-eq version 0x07) has-32-bytes)
+			(some (concat 0x5220 hashbytes))
 			none
-		)))))
+		))))))
 	)
 )
 
@@ -439,9 +612,9 @@
 ;; Validate that a withdrawal's recipient address is well-formed. The logic
 ;; here follows the same rules as pox-4.
 ;;
-;; At a high-level, the version must be a uint between 0 and 6 (inclusive),
+;; At a high-level, the version must be a uint between 0 and 7 (inclusive),
 ;; and the length of the hashbytes must be 20 bytes if the version is <= 4,
-;; and 32 bytes if the version is 5 or 6.
+;; and 32 bytes if the version is between 5 and 7.
 (define-read-only (validate-recipient (recipient { version: (buff 1), hashbytes: (buff 32) }))
 	(let
 		(

@@ -9,7 +9,6 @@ pub mod blocklist_client;
 pub mod codec;
 pub mod config;
 pub mod context;
-pub mod custody;
 pub mod dkg;
 pub mod ecdsa;
 pub mod emily_client;
@@ -23,6 +22,7 @@ pub mod proto;
 pub mod request_decider;
 pub mod rotation_readiness;
 pub mod signature;
+pub mod signer_utxo_keys;
 pub mod stacks;
 pub mod storage;
 #[cfg(any(test, feature = "testing"))]
@@ -149,14 +149,9 @@ pub const DEFAULT_MAX_DEPOSITS_PER_BITCOIN_TX: u16 = 25;
 /// smart contract.
 pub const DEPOSIT_DUST_LIMIT: u64 = 546;
 
-/// This is the max dust amount for a standard transaction using the
-/// default `dustrelayfee` config setting from bitcoin core. The smart
-/// contract has this dust limit as well, but we have our own to make sure
-/// that we respect bitcoin's default dust limits even if the smart
-/// contracts are updated and the check is removed.
-///
-/// See the following for more on the dustrelayfee:
-/// https://github.com/bitcoin/bitcoin/blob/c242fa5be358150d83c2446896b6f4c45c6365e9/src/policy/policy.cpp#L26-L41
+/// The P2PKH withdrawal dust limit at Bitcoin Core's default dust relay fee.
+/// Other recipient scripts have different limits; use
+/// `Script::minimal_non_dust` when validating a withdrawal.
 pub const WITHDRAWAL_DUST_LIMIT: u64 = 546;
 
 /// The minimum number of consecutive Stacks blocks required in the tenure

@@ -88,7 +88,7 @@ pub struct StacksTransactionSignRequest {
     /// The contract transaction to sign.
     #[prost(
         oneof = "stacks_transaction_sign_request::ContractTx",
-        tags = "5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15"
+        tags = "5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16"
     )]
     pub contract_tx: ::core::option::Option<stacks_transaction_sign_request::ContractTx>,
 }
@@ -130,6 +130,9 @@ pub mod stacks_transaction_sign_request {
         /// The `reject` contract call of sbtc-settlement
         #[prost(message, tag = "15")]
         RejectExpiredWithdrawal(super::RejectExpiredWithdrawal),
+        /// The `rotate-keys` contract call of sbtc-settlement
+        #[prost(message, tag = "16")]
+        SettlementRotateKeys(super::SettlementRotateKeys),
     }
 }
 /// The `settle` contract call of sbtc-settlement for a confirmed sweep.
@@ -188,7 +191,7 @@ pub struct SettlementContractDeploy {
 /// The `set-signers-utxo` contract call of sbtc-settlement.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SetSignersUtxo {
-    /// The signers' UTXO that the first hidden-key sweep spends.
+    /// The signers' UTXO that the first v3 sweep spends.
     #[prost(message, optional, tag = "1")]
     pub outpoint: ::core::option::Option<super::super::super::bitcoin::OutPoint>,
     /// The height of the bitcoin block that confirmed it.
@@ -343,6 +346,20 @@ pub struct RotateKeys {
         super::super::super::bitcoin::BitcoinBlockHash,
     >,
 }
+/// The `rotate-keys` contract call of sbtc-settlement, which rotates the
+/// registry to the signers' epoch keys.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SettlementRotateKeys {
+    /// The new signer set.
+    #[prost(message, repeated, tag = "1")]
+    pub new_keys: ::prost::alloc::vec::Vec<super::super::super::crypto::PublicKey>,
+    /// The number of signatures required for the multi-sig wallet.
+    #[prost(uint32, tag = "2")]
+    pub signatures_required: u32,
+    /// The address that deployed sbtc-settlement.
+    #[prost(message, optional, tag = "3")]
+    pub deployer: ::core::option::Option<super::super::StacksAddress>,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum SmartContract {
@@ -420,7 +437,7 @@ pub struct SignerMessage {
     /// The message payload
     #[prost(
         oneof = "signer_message::Payload",
-        tags = "2, 3, 4, 5, 8, 10, 11, 12, 13, 14, 15, 16"
+        tags = "2, 3, 4, 5, 8, 10, 11, 12, 13, 14"
     )]
     pub payload: ::core::option::Option<signer_message::Payload>,
 }
@@ -459,13 +476,6 @@ pub mod signer_message {
         /// A signer's readiness to rotate to a key set.
         #[prost(message, tag = "14")]
         RotationReadiness(super::RotationReadiness),
-        /// A signer's custody keys for the signers' UTXO that replaces the one
-        /// at the announced outpoint.
-        #[prost(message, tag = "15")]
-        CustodyKeyAnnouncement(super::CustodyKeyAnnouncement),
-        /// A signer's BIP340 signature by one of its custody keys.
-        #[prost(message, tag = "16")]
-        CustodySignatureResponse(super::CustodySignatureResponse),
     }
 }
 /// A wsts message.
@@ -568,10 +578,6 @@ pub struct BitcoinPreSignRequest {
     /// used this UTXO as an input.
     #[prost(message, optional, tag = "3")]
     pub last_fees: ::core::option::Option<Fees>,
-    /// The signed custody key announcements that lock the next signers'
-    /// UTXO of a hidden-key sweep. Empty for other sweeps.
-    #[prost(message, repeated, tag = "4")]
-    pub announcements: ::prost::alloc::vec::Vec<CustodyKeyAnnouncement>,
 }
 /// Represents an acknowledgment of a BitcoinPreSignRequest.
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
@@ -602,6 +608,10 @@ pub struct BitcoinSignatureResponse {
     /// The BIP340 signature over the sighash.
     #[prost(message, optional, tag = "2")]
     pub signature: ::core::option::Option<SchnorrSignature>,
+    /// The key that signed, when it is not derived from the sender's network
+    /// key, as for a v3 signers' UTXO, whose keys come from epoch keys.
+    #[prost(message, optional, tag = "3")]
+    pub public_key: ::core::option::Option<super::super::super::crypto::PublicKey>,
 }
 /// A signer's signed readiness to rotate to a key set at the enclosing
 /// Bitcoin tip.
@@ -613,6 +623,22 @@ pub struct RotationReadiness {
     /// The height of the enclosing message's Bitcoin chain tip.
     #[prost(uint64, tag = "2")]
     pub chain_tip_height: u64,
+    /// The following three fields are set together, once rotations go
+    /// through sbtc-settlement, and are absent before then.
+    ///
+    /// The Bitcoin height of the PoX cycle midpoint naming the epoch at the
+    /// enclosing message's Bitcoin chain tip.
+    #[prost(uint64, tag = "3")]
+    pub epoch_height: u64,
+    /// The sender's epoch key for that epoch.
+    #[prost(message, optional, tag = "4")]
+    pub epoch_key: ::core::option::Option<super::super::super::crypto::PublicKey>,
+    /// A signature by the epoch key over the epoch, the sender's network key
+    /// and the epoch key.
+    #[prost(message, optional, tag = "5")]
+    pub proof_of_possession: ::core::option::Option<
+        super::super::super::crypto::EcdsaSignature,
+    >,
 }
 /// This type is a container for all deposits and withdrawals that are part
 /// of a transaction package.
@@ -625,49 +651,4 @@ pub struct TxRequestIds {
     /// transaction.
     #[prost(message, repeated, tag = "2")]
     pub withdrawals: ::prost::alloc::vec::Vec<QualifiedRequestId>,
-}
-/// A signer's announcement of its custody keys for a sweep package that
-/// spends the signers' UTXO at `outpoint` and is built at chain tip
-/// `height`. Its extended public key for the package gives its key for
-/// every position in the package. The announcing signer signs it, so the
-/// coordinator can forward it in a BitcoinPreSignRequest.
-#[derive(Clone, Copy, PartialEq, ::prost::Message)]
-pub struct CustodyKeyAnnouncement {
-    /// The signers' UTXO that the package spends.
-    #[prost(message, optional, tag = "1")]
-    pub outpoint: ::core::option::Option<super::super::super::bitcoin::OutPoint>,
-    /// The Bitcoin chain tip height that the package is built at.
-    #[prost(uint64, tag = "2")]
-    pub height: u64,
-    /// The announcing signer's network public key.
-    #[prost(message, optional, tag = "3")]
-    pub signer: ::core::option::Option<super::super::super::crypto::PublicKey>,
-    /// The public key of the signer's extended key for the package.
-    #[prost(message, optional, tag = "4")]
-    pub package_key: ::core::option::Option<super::super::super::crypto::PublicKey>,
-    /// The chain code of the signer's extended key for the package.
-    #[prost(message, optional, tag = "5")]
-    pub chain_code: ::core::option::Option<super::super::super::crypto::Uint256>,
-    /// A signature by the package key proving possession.
-    #[prost(message, optional, tag = "6")]
-    pub proof_of_possession: ::core::option::Option<
-        super::super::super::crypto::EcdsaSignature,
-    >,
-    /// A signature by the signer's network key over the other fields.
-    #[prost(message, optional, tag = "7")]
-    pub signature: ::core::option::Option<super::super::super::crypto::EcdsaSignature>,
-}
-/// A signer's BIP340 signature over a hidden-key signers' input, made with
-/// one of its custody keys.
-#[derive(Clone, Copy, PartialEq, ::prost::Message)]
-pub struct CustodySignatureResponse {
-    /// The sighash that was signed.
-    #[prost(message, optional, tag = "1")]
-    pub sighash: ::core::option::Option<super::super::super::crypto::Uint256>,
-    /// The custody key that signed.
-    #[prost(message, optional, tag = "2")]
-    pub public_key: ::core::option::Option<super::super::super::crypto::PublicKey>,
-    /// The BIP340 signature over the sighash.
-    #[prost(message, optional, tag = "3")]
-    pub signature: ::core::option::Option<SchnorrSignature>,
 }

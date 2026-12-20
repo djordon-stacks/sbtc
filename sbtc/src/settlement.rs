@@ -25,14 +25,14 @@ use clarity::vm::types::PrincipalData;
 use clarity::vm::types::TupleData;
 use clarity::vm::types::Value;
 
-use crate::custody::CUSTODY_PACKAGE_POSITIONS;
 use crate::error::Error;
+use crate::signer_utxo_keys::SIGNER_UTXO_PACKAGE_POSITIONS;
 
 /// The `OP_RETURN` version byte that marks a settlement commitment.
 pub const SETTLEMENT_OP_RETURN_VERSION: u8 = 3;
 
 /// The most sweeps in a package.
-pub const MAX_SETTLEMENT_PACKAGE_COUNT: usize = CUSTODY_PACKAGE_POSITIONS;
+pub const MAX_SETTLEMENT_PACKAGE_COUNT: usize = SIGNER_UTXO_PACKAGE_POSITIONS;
 
 /// The most deposits one sweep can settle. It matches the `deposits` list
 /// size in `sbtc-settlement`.

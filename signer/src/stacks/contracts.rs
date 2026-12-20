@@ -43,6 +43,7 @@ use blockstack_lib::util_lib::strings::StacksString;
 use clarity::vm::types::TypeSignature;
 
 use crate::DEPOSIT_DUST_LIMIT;
+use crate::MAX_KEYS;
 use crate::ROTATION_READINESS_MARGIN;
 use crate::WITHDRAWAL_BLOCKS_EXPIRY;
 use crate::bitcoin::BitcoinInteract as _;
@@ -52,6 +53,8 @@ use crate::context::Context;
 use crate::error::Error;
 use crate::keys::PublicKey;
 use crate::rotation_readiness::num_ready_signers;
+use crate::rotation_readiness::num_ready_signers_for;
+use crate::signer_utxo_keys::registry_private_key;
 use crate::stacks::api::AccountInfo;
 use crate::stacks::api::SignerSetInfo;
 use crate::stacks::settlement::RejectExpiredWithdrawal;
@@ -59,6 +62,7 @@ use crate::stacks::settlement::SetSignersUtxo;
 use crate::stacks::settlement::SettleCall;
 use crate::stacks::settlement::SettlementContractDeploy;
 use crate::stacks::settlement::UpdateProtocolContract;
+use crate::stacks::settlement::settlement_rotates_keys;
 use crate::stacks::wallet::SignerWallet;
 use crate::storage::DbRead;
 use crate::storage::model::BitcoinBlockHash;
@@ -322,17 +326,30 @@ impl StxTransferV1 {
             return Err(error(StxTransferErrorMsg::OriginIsRecipient));
         }
         let origin_wallet = self.load_origin_wallet(ctx).await?;
-        if !origin_wallet.public_keys().contains(&config.public_key()) {
-            return Err(error(StxTransferErrorMsg::NotInOriginSignerSet));
+        let bootstrap_origin = origin_wallet.public_keys().contains(&config.public_key());
+        if !bootstrap_origin {
+            let chain_tip = ctx
+                .state()
+                .bitcoin_chain_tip()
+                .ok_or_else(|| error(StxTransferErrorMsg::NotInOriginSignerSet))?;
+            let is_member = |key: &PublicKey| origin_wallet.public_keys().contains(key);
+            let own_key =
+                registry_private_key(ctx, config.private_key, chain_tip.block_height, is_member)
+                    .await;
+            if own_key.is_err() {
+                return Err(error(StxTransferErrorMsg::NotInOriginSignerSet));
+            }
         }
-        // Only registry signers that we can reach will sign.
+        // For bootstrap wallets, check which original signers remain reachable.
+        // Old epoch keys are not network keys, so the signing round checks
+        // their availability.
         let current_signer_set = ctx.state().current_signer_set();
         let reachable = origin_wallet
             .public_keys()
             .intersection(current_wallet.public_keys())
             .filter(|key| current_signer_set.is_signer(key))
             .count();
-        if reachable < usize::from(origin_wallet.signatures_required()) {
+        if bootstrap_origin && reachable < usize::from(origin_wallet.signatures_required()) {
             return Err(error(StxTransferErrorMsg::ThresholdNotReachable));
         }
 
@@ -432,6 +449,9 @@ pub enum ContractCall {
     /// Call the `reject` function in the `sbtc-settlement` smart
     /// contract.
     RejectExpiredWithdrawal(Box<RejectExpiredWithdrawal>),
+    /// Call the `rotate-keys` function in the `sbtc-settlement` smart
+    /// contract.
+    SettlementRotateKeys(Box<SettlementRotateKeys>),
 }
 
 impl AsTxPayload for ContractCall {
@@ -445,6 +465,7 @@ impl AsTxPayload for ContractCall {
             ContractCall::UpdateProtocolContract(contract) => contract.tx_payload(),
             ContractCall::Settle(contract) => contract.tx_payload(),
             ContractCall::RejectExpiredWithdrawal(contract) => contract.tx_payload(),
+            ContractCall::SettlementRotateKeys(contract) => contract.tx_payload(),
         }
     }
     fn post_conditions(&self) -> StacksTxPostConditions {
@@ -469,6 +490,9 @@ impl AsTxPayload for ContractCall {
             }
             ContractCall::Settle(contract) => AsContractCall::post_conditions(contract.deref()),
             ContractCall::RejectExpiredWithdrawal(contract) => {
+                AsContractCall::post_conditions(contract.deref())
+            }
+            ContractCall::SettlementRotateKeys(contract) => {
                 AsContractCall::post_conditions(contract.deref())
             }
         }
@@ -1408,6 +1432,39 @@ impl AsContractCall for RejectWithdrawalV1 {
     }
 }
 
+/// Require the threshold plus [`ROTATION_READINESS_MARGIN`] ready members
+/// of a new signer set, capped by its size.
+fn num_ready_signers_required(signatures_required: u16, num_signers: usize) -> usize {
+    let required = signatures_required.saturating_add(ROTATION_READINESS_MARGIN);
+    usize::from(required).min(num_signers)
+}
+
+/// Return `keys` as the `(list 128 (buff 33))` argument of a rotate-keys
+/// contract call.
+fn signer_keys_clarity_list(keys: &BTreeSet<PublicKey>) -> ClarityValue {
+    static KEYS_ARGUMENT_DATA_TYPE: OnceLock<ListTypeData> = OnceLock::new();
+    let type_signature = KEYS_ARGUMENT_DATA_TYPE.get_or_init(|| {
+        // A Result::Err is returned whenever the "depth" of the type is
+        // too large or if the maximum size of an input with the given type
+        // is too large. None of this is true for us, the depth is 1 or 2
+        // and the size is 128 * 33 bytes, which is under the limit of 1 MB.
+        ListTypeData::new_list(TypeSignature::BUFFER_33.clone(), MAX_KEYS as u32)
+            .expect("Error: legal ListTypeData marked as invalid")
+    });
+    let data = keys
+        .iter()
+        .map(|key| {
+            let data = key.serialize().to_vec();
+            ClarityValue::Sequence(SequenceData::Buffer(BuffData { data }))
+        })
+        .collect();
+    let list = ListData {
+        data,
+        type_signature: type_signature.clone(),
+    };
+    ClarityValue::Sequence(SequenceData::List(list))
+}
+
 /// This struct is used to generate a properly formatted Stacks transaction
 /// for calling the rotate-keys-wrapper function in the
 /// sbtc-bootstrap-signers smart contract.
@@ -1449,10 +1506,7 @@ impl RotateKeysV1 {
     /// Require the threshold plus [`ROTATION_READINESS_MARGIN`] ready
     /// members, capped by the new set's size.
     pub fn num_ready_signers_required(&self) -> usize {
-        let required = self
-            .signatures_required
-            .saturating_add(ROTATION_READINESS_MARGIN);
-        usize::from(required).min(self.new_keys.len())
+        num_ready_signers_required(self.signatures_required, self.new_keys.len())
     }
 
     /// Load the key rotation target active at the given Bitcoin block reference.
@@ -1478,31 +1532,12 @@ impl RotateKeysV1 {
             .get_latest_encrypted_dkg_shares()
             .await?
             .ok_or(Error::NoDkgShares)?;
+        let public_keys = shares.signer_set_public_keys();
         Ok(Self {
             aggregate_key: shares.aggregate_key.into(),
-            new_keys: shares.signer_set_public_keys(),
+            new_keys: public_keys,
             deployer: config.deployer.clone(),
             signatures_required: shares.signature_share_threshold,
-        })
-    }
-
-    /// This function returns the clarity description of one of the inputs
-    /// to the contract call.
-    ///
-    /// # Notes
-    ///
-    /// One of the inputs, new-keys, is a (list 128 (buff 33)). This
-    /// function represents this data type.
-    fn list_data_type() -> &'static ListTypeData {
-        static KEYS_ARGUMENT_DATA_TYPE: OnceLock<ListTypeData> = OnceLock::new();
-        KEYS_ARGUMENT_DATA_TYPE.get_or_init(|| {
-            // A Result::Err is returned whenever the "depth" of the type
-            // is too large or if the maximum size of an input with the
-            // given type is too large. None of this is true for us, the
-            // depth is 1 or 2 and the size is 128 * 33 bytes, which is
-            // under the limit of 1 MB.
-            ListTypeData::new_list(TypeSignature::BUFFER_33.clone(), crate::MAX_KEYS as u32)
-                .expect("Error: legal ListTypeData marked as invalid")
         })
     }
 }
@@ -1532,26 +1567,9 @@ impl AsContractCall for RotateKeysV1 {
     ///
     ///   (new-keys (list 128 (buff 33))) (new-aggregate-pubkey (buff 33))
     fn as_contract_args(&self) -> Vec<ClarityValue> {
-        let new_key_data: Vec<ClarityValue> = self
-            .new_keys
-            .iter()
-            .map(|pk| {
-                let data = pk.serialize().to_vec();
-                ClarityValue::Sequence(SequenceData::Buffer(BuffData { data }))
-            })
-            .collect();
-
-        let new_keys = ListData {
-            data: new_key_data,
-            type_signature: Self::list_data_type().clone(),
-        };
-
-        // The public key needs to be exactly 33 bytes in this contract
-        // call.
         let key = self.aggregate_key.to_bytes();
-
         vec![
-            ClarityValue::Sequence(SequenceData::List(new_keys)),
+            signer_keys_clarity_list(&self.new_keys),
             ClarityValue::Sequence(SequenceData::Buffer(BuffData { data: key.to_vec() })),
             ClarityValue::UInt(self.signatures_required as u128),
         ]
@@ -1561,20 +1579,21 @@ impl AsContractCall for RotateKeysV1 {
     /// criteria:
     ///
     /// 1. That the smart contract deployer matches the deployer in our context.
-    /// 2. That the signing set matches the signing set for the most recent
+    /// 2. That `sbtc-settlement` does not make rotations yet.
+    /// 3. That the signing set matches the signing set for the most recent
     ///    DKG run, or after DKG is disabled the configured signing set.
-    /// 3. That the aggregate key matches the one that was output as part of
+    /// 4. That the aggregate key matches the one that was output as part of
     ///    the most recent DKG, or after DKG is disabled that it identifies the
     ///    current Bitcoin chain tip.
-    /// 4. Before DKG is disabled, that the DKG shares are in the verified
+    /// 5. Before DKG is disabled, that the DKG shares are in the verified
     ///    state.
-    /// 5. That the signature threshold matches the one that was used in the
+    /// 6. That the signature threshold matches the one that was used in the
     ///    most recent DKG, or after DKG is disabled the configured threshold.
-    /// 6. After DKG is disabled, that the registry does not already hold this
+    /// 7. After DKG is disabled, that the registry does not already hold this
     ///    signer set and threshold.
-    /// 7. After DKG is disabled, enough members of the new set have sent
+    /// 8. After DKG is disabled, enough members of the new set have sent
     ///    recent readiness messages for our configured key set.
-    /// 8. That there are no other rotate-keys contract calls with these same
+    /// 9. That there are no other rotate-keys contract calls with these same
     ///    details already confirmed on the canonical Stacks blockchain.
     async fn validate<C>(&self, ctx: &C, req_ctx: &ReqContext) -> Result<(), Error>
     where
@@ -1583,11 +1602,16 @@ impl AsContractCall for RotateKeysV1 {
         let db = ctx.get_storage();
 
         // 1. That the smart contract deployer matches the deployer in our context.
+        let config = &ctx.config().signer;
         if self.deployer != req_ctx.deployer {
             return Err(RotateKeysErrorMsg::DeployerMismatch.into_error(req_ctx, self));
         }
 
-        let config = &ctx.config().signer;
+        // 2. That rotations do not go through sbtc-settlement yet.
+        if settlement_rotates_keys(ctx, req_ctx.chain_tip.block_height).await? {
+            return Err(RotateKeysErrorMsg::SettlementRotatesKeys.into_error(req_ctx, self));
+        }
+
         let dkg_is_disabled = config.is_dkg_disabled(req_ctx.chain_tip.block_height);
         let latest_dkg = if dkg_is_disabled {
             None
@@ -1603,12 +1627,12 @@ impl AsContractCall for RotateKeysV1 {
             .map(|shares| shares.signer_set_public_keys())
             .unwrap_or_else(|| config.bootstrap_signing_set.clone());
 
-        // 2. That the signing set matches the active key set.
+        // 3. That the signing set matches the active key set.
         if self.new_keys != expected_public_keys {
             return Err(RotateKeysErrorMsg::SignerSetMismatch.into_error(req_ctx, self));
         }
 
-        // 3. That the registry key is the active v1 aggregate key or, for a
+        // 4. That the registry key is the active v1 aggregate key or, for a
         //    v2 rotation, is uniquely derived from this Bitcoin chain tip.
         let expected_registry_key = match &latest_dkg {
             Some(shares) => shares.aggregate_key.into(),
@@ -1618,7 +1642,7 @@ impl AsContractCall for RotateKeysV1 {
             return Err(RotateKeysErrorMsg::AggregateKeyMismatch.into_error(req_ctx, self));
         }
 
-        // 4. Before DKG is disabled, the DKG shares must be verified.
+        // 5. Before DKG is disabled, the DKG shares must be verified.
         if latest_dkg
             .as_ref()
             .is_some_and(|shares| !matches!(shares.dkg_shares_status, DkgSharesStatus::Verified))
@@ -1626,7 +1650,7 @@ impl AsContractCall for RotateKeysV1 {
             return Err(RotateKeysErrorMsg::DkgSharesNotVerified.into_error(req_ctx, self));
         }
 
-        // 5. That the signature threshold matches the active key set.
+        // 6. That the signature threshold matches the active key set.
         let expected_threshold = latest_dkg
             .map(|shares| shares.signature_share_threshold)
             .unwrap_or(config.bootstrap_signatures_required);
@@ -1634,7 +1658,7 @@ impl AsContractCall for RotateKeysV1 {
             return Err(RotateKeysErrorMsg::SignaturesRequiredMismatch.into_error(req_ctx, self));
         }
 
-        // 6. After DKG is disabled, the registry must not already hold
+        // 7. After DKG is disabled, the registry must not already hold
         //    this signer set and threshold. A v2 registry key is unique to
         //    each block, so the check below never catches a rotation that
         //    changes nothing, and each one costs the signers a fee.
@@ -1643,7 +1667,7 @@ impl AsContractCall for RotateKeysV1 {
             return Err(RotateKeysErrorMsg::RegistryUpToDate.into_error(req_ctx, self));
         }
 
-        // 7. After DKG ends, require readiness in place of DKG verification.
+        // 8. After DKG ends, require readiness in place of DKG verification.
         if dkg_is_disabled {
             let num_ready = num_ready_signers(ctx, &req_ctx.chain_tip).await?;
             let num_required = self.num_ready_signers_required();
@@ -1653,7 +1677,7 @@ impl AsContractCall for RotateKeysV1 {
             }
         }
 
-        // 8. That there are no other rotate-keys contract calls with these same
+        // 9. That there are no other rotate-keys contract calls with these same
         //    details already confirmed on the canonical Stacks blockchain.
         let key_rotation_exists_fut = db.key_rotation_exists(
             &req_ctx.stacks_chain_tip,
@@ -1665,6 +1689,137 @@ impl AsContractCall for RotateKeysV1 {
             return Err(RotateKeysErrorMsg::KeyRotationExists.into_error(req_ctx, self));
         }
 
+        Ok(())
+    }
+}
+
+/// The `rotate-keys` call of `sbtc-settlement`, which rotates the
+/// registry to the signers' epoch keys.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub struct SettlementRotateKeys {
+    /// The new signer set.
+    pub new_keys: BTreeSet<PublicKey>,
+    /// The number of signatures required for the multi-sig wallet.
+    pub signatures_required: u16,
+    /// The address that deployed `sbtc-settlement`.
+    pub deployer: StacksAddress,
+}
+
+impl SettlementRotateKeys {
+    /// Return the rotation due at `chain_tip`, or `None` when no rotation
+    /// is due or not every signer has announced its key.
+    ///
+    /// The new set is the epoch keys of every signer in the configured
+    /// signer set for the epoch at `chain_tip`, with the configured
+    /// threshold. So the set changes only when every signer agrees on it.
+    /// A rotation is due when the registry does not hold that set, either
+    /// because the epoch is new or because the configured set changed.
+    pub async fn load<C>(ctx: &C, chain_tip: BitcoinBlockHeight) -> Result<Option<Self>, Error>
+    where
+        C: Context,
+    {
+        let config = &ctx.config().signer;
+        let state = ctx.state();
+        let registry = state
+            .registry_signer_set_info()
+            .ok_or(Error::NoKeyRotationEvent)?;
+        let pox = ctx.get_stacks_client().get_pox_info().await?;
+        let Some(epoch) = pox.key_epoch_at_tip(chain_tip) else {
+            return Ok(None);
+        };
+        let Some(new_keys) = state.epoch_keys(epoch, &config.bootstrap_signing_set) else {
+            return Ok(None);
+        };
+        let rotation = Self {
+            new_keys,
+            signatures_required: config.bootstrap_signatures_required,
+            deployer: config.settlement_deployer(),
+        };
+        Ok(
+            (!registry.matches(&rotation.new_keys, rotation.signatures_required))
+                .then_some(rotation),
+        )
+    }
+
+    /// Return the number of signers, us included, whose recent readiness
+    /// names our configured signer set and threshold. Every signer must
+    /// be ready before a rotation.
+    pub async fn num_ready_signers<C>(
+        &self,
+        ctx: &C,
+        chain_tip: &BitcoinBlockRef,
+    ) -> Result<usize, Error>
+    where
+        C: Context,
+    {
+        let Some(key_set_id) = ctx.state().configured_key_set_id() else {
+            return Ok(0);
+        };
+        num_ready_signers_for(ctx, chain_tip, key_set_id).await
+    }
+
+    /// The number of ready signers needed before rotating: all of them.
+    pub fn num_ready_signers_required(&self) -> usize {
+        self.new_keys.len()
+    }
+}
+
+impl AsTxPayload for SettlementRotateKeys {
+    fn tx_payload(&self) -> TransactionPayload {
+        TransactionPayload::ContractCall(self.as_contract_call())
+    }
+    fn post_conditions(&self) -> StacksTxPostConditions {
+        AsContractCall::post_conditions(self)
+    }
+}
+
+impl AsContractCall for SettlementRotateKeys {
+    const CONTRACT_NAME: &'static str = "sbtc-settlement";
+    const FUNCTION_NAME: &'static str = "rotate-keys";
+
+    fn deployer_address(&self) -> &StacksAddress {
+        &self.deployer
+    }
+
+    /// The contract derives the registry key from the Bitcoin tip when the
+    /// call executes, so the arguments are only the keys and threshold.
+    fn as_contract_args(&self) -> Vec<ClarityValue> {
+        vec![
+            signer_keys_clarity_list(&self.new_keys),
+            ClarityValue::UInt(u128::from(self.signatures_required)),
+        ]
+    }
+
+    /// Validates that:
+    ///
+    /// 1. The call is to the configured `sbtc-settlement`.
+    /// 2. Rotations go through `sbtc-settlement`.
+    /// 3. A rotation is due and its keys and threshold are the ones we
+    ///    compute from the epoch key announcements.
+    /// 4. Every signer in the new set has sent recent readiness for our
+    ///    configured signer set and threshold.
+    async fn validate<C>(&self, ctx: &C, req_ctx: &ReqContext) -> Result<(), Error>
+    where
+        C: Context + Send + Sync,
+    {
+        let chain_tip = req_ctx.chain_tip.block_height;
+        if self.deployer != ctx.config().signer.settlement_deployer() {
+            return Err(Error::UnexpectedSettlementDeployer(self.deployer.clone()));
+        }
+        if !settlement_rotates_keys(ctx, chain_tip).await? {
+            return Err(Error::SignerKeyRotationInactive);
+        }
+        let expected = Self::load(ctx, chain_tip)
+            .await?
+            .ok_or(Error::SettlementRotationNotDue)?;
+        if *self != expected {
+            return Err(Error::UnexpectedSettlementRotation(Box::new(self.clone())));
+        }
+        let num_ready = self.num_ready_signers(ctx, &req_ctx.chain_tip).await?;
+        let num_required = self.num_ready_signers_required();
+        if num_ready < num_required {
+            return Err(Error::SettlementRotationNotReady { num_ready, num_required });
+        }
         Ok(())
     }
 }
@@ -1700,6 +1855,9 @@ impl std::error::Error for RotateKeysValidationError {
 /// transactions.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum RotateKeysErrorMsg {
+    /// Rotations go through `sbtc-settlement`, not this contract.
+    #[error("rotations go through sbtc-settlement")]
+    SettlementRotatesKeys,
     /// The smart contract deployer is fixed, so this should always match.
     #[error("The deployer in the transaction does not match the expected deployer")]
     DeployerMismatch,
@@ -1769,16 +1927,16 @@ pub enum SmartContract {
     /// sbtc-token contract.
     SbtcBootstrapSigners,
     /// The sbtc-bitcoin contract, for parsing and verifying Bitcoin data.
-    /// It is deployed for hidden-key custody, from the signers' wallet.
+    /// The signers deploy it at the hand-off, from their wallet.
     SbtcBitcoin,
     /// The sbtc-settlement-deposit contract, which takes the deposit role
-    /// at the hand-off to hidden-key custody.
+    /// at the hand-off.
     SbtcSettlementDeposit,
     /// The sbtc-settlement-withdrawal contract, which takes the
-    /// withdrawal role at the hand-off to hidden-key custody.
+    /// withdrawal role at the hand-off.
     SbtcSettlementWithdrawal,
-    /// The sbtc-settlement contract, which settles hidden-key sweeps
-    /// through the two contracts above.
+    /// The sbtc-settlement contract, which settles sweeps through the two
+    /// contracts above and takes the governance role at the hand-off.
     SbtcSettlement,
 }
 
@@ -2007,10 +2165,9 @@ mod tests {
 
     #[test]
     fn rotate_keys_wrapper_contract_call_creation() {
-        // This is to check that the RotateKeysV1::list_data_type function
-        // doesn't panic. If it doesn't panic now, it can never panic at
-        // runtime.
-        let _ = RotateKeysV1::list_data_type();
+        // This is to check that signer_keys_clarity_list doesn't panic. If
+        // it doesn't panic now, it can never panic at runtime.
+        let _ = signer_keys_clarity_list(&BTreeSet::new());
 
         let mut rng = get_rng();
         let secret_keys = [
@@ -2028,6 +2185,23 @@ mod tests {
         // This is to check that this function doesn't implicitly panic. If
         // it doesn't panic now, it can never panic at runtime.
         let _ = call.as_contract_call();
+    }
+
+    #[test]
+    fn wallet_principal_fixtures() {
+        for (count, threshold, expected) in [
+            (17, 17, "SNA4M6FXZNYKFBV08Z7NGEBNDSAVC5RCAQ5A64KZ"),
+            (128, 128, "SN6X3HY1QXGRWQHQQ1N4RQP10RPZB0Z7X6CQWHH7"),
+        ] {
+            let keys = (1..=count)
+                .map(|byte| {
+                    let secret = SecretKey::from_slice(&[byte as u8; 32]).unwrap();
+                    PublicKey::from(secret.public_key(SECP256K1))
+                })
+                .collect::<BTreeSet<_>>();
+            let wallet = SignerWallet::new(&keys, threshold, NetworkKind::Testnet, 0).unwrap();
+            assert_eq!(wallet.address().to_string(), expected, "{count} keys");
+        }
     }
 
     #[test]
@@ -2090,6 +2264,7 @@ mod tests {
         let mut shares: crate::storage::model::EncryptedDkgShares =
             fake::Faker.fake_with_rng(&mut rng);
         shares.dkg_shares_status = DkgSharesStatus::Verified;
+        shares.signature_share_threshold = shares.signer_set_public_keys().len() as u16;
 
         let context = TestContext::builder()
             .with_in_memory_storage()

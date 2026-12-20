@@ -8,14 +8,34 @@ Bitcoin, charges each request an even share of the sweep's fee, mints
 deposits, accepts withdrawals and rejects expired withdrawal requests in
 one call. Anyone can also reject an expired withdrawal request.
 
-Admin actions stay with the registry's signer principal, as explicit
-contract calls. `sbtc-bootstrap-signers` keeps the governance role, so
-role changes and key rotations go through its wrappers as they do today,
-and the signer principal sets the signers' UTXO with `set-signers-utxo`.
+Admin actions remain explicit multisig contract calls. After the deposit
+and withdrawal roles move, `sbtc-settlement` takes the governance role.
+It rotates keys and changes roles through the registry, while the signer
+principal sets the signers' UTXO with `set-signers-utxo`.
+
+From the configured Bitcoin activation height, each signer derives a new
+Stacks key, its epoch key, at the midpoint of each PoX cycle. A signer
+sends its epoch key, with a proof of possession, in its rotation readiness
+message when the epoch is new or its configured signer set and threshold
+disagree with the registry. Signers keep only epoch keys for the epoch at
+their own chain tip. The new set is every configured signer's epoch key
+with the configured threshold, and the signers call `rotate-keys` only
+once every configured signer has sent its key and readiness for the same
+configuration. So the set changes only when every signer agrees on it.
+The contract assigns each successful rotation the next key-set number.
+The signers check the PoX schedule; the contract does not need the
+epoch. The registry's opaque aggregate-key is `0xff` followed by the
+Bitcoin tip hash when the call executes; a second call in the same
+Bitcoin block fails the registry's replay check.
+
+Sweeps lock the signers' UTXO to the public `/0/0` children of the
+registry keys, so they go on while a rotation waits, and set their lock
+time to the epoch at the chain tip, the latest epoch any of those keys
+can be from. A sweep with no user requests moves the UTXO into the new
+output when the registry rotates.
 
 The contracts track the signers' UTXO by outpoint only. They do not care
-which keys lock it, so they work the same whether the signers keep their
-keys between sweeps or switch them with every sweep.
+which keys lock it.
 
 The contracts are Clarity 6, which adds `verify-merkle-proof`, so they
 can only be deployed once Stacks is in epoch 4.0.
@@ -96,11 +116,13 @@ does not check the magic bytes, which depend on the network. Version
   equal input `i + 1`'s outpoint. `amount` is the outpoint's value.
 - `withdrawals`: output `i + 2` pays request `withdrawals[i]`.
 
-Everything in the settlement data can be read from Bitcoin: the deposit
-outpoints are the sweep's inputs, their amounts and recipients are in the
-deposit transactions and the scripts the sweep spends, and the
-withdrawal IDs are in the `OP_RETURN`. So anyone can rebuild the data and
-settle a sweep without the signers.
+The sweep's inputs identify the deposit outpoints, and its `OP_RETURN`
+encodes the withdrawal IDs. The signers reconstruct the deposit amounts and
+recipients from their existing deposit-request records, then check the
+settlement-data hash against the sweep's `OP_RETURN` commitment before
+submitting `settle`. A v2 deposit script commits to the recipient by hash,
+so the recipient cannot be recovered from Bitcoin alone; another caller
+needs the deposit-request metadata to reconstruct the same settlement data.
 
 `sbtc-settlement` exposes `settlement-commitment` and
 `read-commitment-script` as read-only functions so that off-chain code can
@@ -282,11 +304,41 @@ same arguments as in `sbtc-withdrawal`, with two more checks:
 | `0x00`               | P2PKH                            | 546            |
 | `0x01` `0x02` `0x03` | P2SH, P2SH-P2WPKH and P2SH-P2WSH | 540            |
 | `0x04`               | P2WPKH                           | 294            |
-| `0x05` `0x06`        | P2WSH and P2TR                   | 330            |
+| `0x05` `0x06` `0x07` | P2WSH, P2TR and P2MR              | 330            |
 
 The minimum max fee is the median of the per-request fees of the last 11
 sweeps that had requests, which `settle-withdrawals` records. The list starts as eleven fees of 1,000
 sats. `get-recent-sweep-fees` returns it, oldest first.
+
+### Withdrawal recipient blocklist
+
+The current registry signer principal calls `update-blocked-recipients` with
+recipient additions, removals, and the Bitcoin block height through which
+the list was checked. The call applies both sets atomically, removing first
+and then adding. Duplicate additions and removals are harmless. An empty
+update records that the signers checked a newer Bitcoin height and found
+no difference. The submitted height must not precede the stored height or
+exceed the current burn height, and must be above zero.
+`get-blocklist-bitcoin-height` returns the last checked height, and zero
+before the first update.
+
+The first withdrawal request made after the first update, and its Bitcoin
+height, are recorded once. `get-first-screened-request` returns them. The
+blocklist screened that request and every later one, so the signers do not
+vote on them; earlier requests still need votes.
+
+Recipients form a doubly linked list. `get-blocked-recipients` returns up
+to 100 recipients and the first unvisited recipient as its next cursor.
+Signers pass the same Stacks block ID as the read-only call's chain tip for
+every page, as in spox, to obtain a consistent snapshot. They compare that
+snapshot against their current Bitcoin blocklist and only submit a delta
+when one exists, or an empty update to record a newer checked height.
+The initial list should be loaded before this contract takes the withdrawal
+role.
+
+`is-blocked-recipient` checks the active list. A blocked recipient cannot
+be used for a new withdrawal request; requests created before the update
+are unaffected. Signer submission of updates is not enabled yet.
 
 ### Accepting
 
@@ -395,15 +447,21 @@ as one sat.
 The registry's signer principal keeps its authority over the protocol,
 and uses it through explicit contract calls rather than sweeps:
 
-- `sbtc-bootstrap-signers.update-protocol-contract-wrapper` moves a role
-  to another contract, which is how these contracts are upgraded.
-- `sbtc-bootstrap-signers.rotate-keys-wrapper` rotates the registry's
-  signer set. The contracts do not need to know: the rotation's sweep
-  spends the stored signers' UTXO like any other.
+- `sbtc-settlement.update-protocol-contract` moves a role to another
+  contract after the governance handoff.
+- `sbtc-settlement.rotate-keys` rotates the registry's signer set
+  and assigns the next key-set number. The contract derives the Stacks
+  principal from the sorted public keys and threshold, and atomically transfers
+  the old principal's remaining STX to it when the principal changes. The
+  signers check the scheduled keys before signing. The contract uses the
+  execution Bitcoin tip as the registry key.
 - `sbtc-settlement.set-signers-utxo` sets the signers' UTXO.
+- `sbtc-settlement.set-token-name`, `set-token-symbol`, and `set-token-uri`
+  update token metadata through the token contract's governance functions.
 
-The token's name, symbol and URI can only be changed by the governance
-contract, and `sbtc-bootstrap-signers` has no function for it, as today.
+Each metadata call requires the registry's current signer principal as
+`tx-sender`. The token contract also requires `sbtc-settlement` to hold the
+governance role.
 
 A successor to `sbtc-settlement` reads `get-signers-utxo` to take over the
 signers' UTXO, its confirmation height and amount, and `get-package` to
@@ -423,9 +481,11 @@ current signer principal, as `tx-sender`, can call it. The handoff is:
 
 1. The signer principal calls `sbtc-settlement.set-signers-utxo`.
 2. The signer principal calls `sbtc-bootstrap-signers.update-protocol-contract-wrapper`
-   for the deposit role, then the withdrawal role.
+   for the deposit role, then the withdrawal role, then governance.
 
-After step 2 only a confirmed sweep can mint sBTC or accept a withdrawal.
+After the withdrawal role moves only a confirmed sweep can mint sBTC or
+accept a withdrawal. Governance moves last so the bootstrap wrapper can
+complete the handoff.
 
 The signer principal can call it again to recover when a transaction
 that spends the stored UTXO cannot be settled, for example a sweep signed

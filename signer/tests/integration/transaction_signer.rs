@@ -519,7 +519,6 @@ async fn assert_should_be_able_to_handle_sbtc_requests() {
         request_package: vec![sbtc_requests],
         fee_rate,
         last_fees: None,
-        announcements: Vec::new(),
     };
 
     let sbtc_state = signer::bitcoin::utxo::SignerBtcState {
@@ -690,7 +689,6 @@ async fn presign_requests_with_dkg_shares_status(status: DkgSharesStatus, is_ok:
         request_package: vec![sbtc_requests],
         fee_rate: 2.0,
         last_fees: None,
-        announcements: Vec::new(),
     };
 
     let result = tx_signer
@@ -796,7 +794,6 @@ pub async fn presign_request_ignore_request_if_already_processed_this_block() {
         request_package: vec![sbtc_requests],
         fee_rate: 2.0,
         last_fees: None,
-        announcements: Vec::new(),
     };
 
     let result = tx_signer
@@ -1051,7 +1048,6 @@ async fn presign_rows_only_written_for_valid_transactions(request_counts: Vec<Tx
         request_package,
         fee_rate: 2.0,
         last_fees: None,
-        announcements: Vec::new(),
     };
 
     // Start with empty tables, so that every row we find below was

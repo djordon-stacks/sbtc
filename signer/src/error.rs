@@ -17,6 +17,7 @@ use crate::keys::PublicKey;
 use crate::keys::PublicKeyXOnly;
 use crate::stacks::contracts::DepositValidationError;
 use crate::stacks::contracts::RotateKeysValidationError;
+use crate::stacks::contracts::SettlementRotateKeys;
 use crate::stacks::contracts::SmartContract;
 use crate::stacks::contracts::StxTransferErrorMsg;
 use crate::stacks::contracts::WithdrawalAcceptValidationError;
@@ -623,20 +624,20 @@ pub enum Error {
     #[error("missing signer utxo")]
     MissingSignerUtxo,
 
-    /// A deposit is locked to a hidden-key set, which only ever locks the
+    /// A deposit is locked to a v3 key set, which only ever locks the
     /// signers' UTXO.
-    #[error("deposits to a hidden-key set are not supported")]
+    #[error("deposits to a v3 key set are not supported")]
     UnsupportedHiddenKeyDeposit,
 
-    /// A hidden-key sweep package has more transactions than the
-    /// announcements have key positions.
-    #[error("hidden-key sweep package has {0} transactions, more than the announced key positions")]
+    /// A v3 sweep package has more transactions than the
+    /// package supports.
+    #[error("v3 sweep package has {0} transactions, more than supported positions")]
     HiddenKeyPackageLength(usize),
 
-    /// A hidden-key sweep proposal has more deposits or withdrawals than
+    /// A v3 sweep proposal has more deposits or withdrawals than
     /// `settle` accepts, so the sweep could never settle.
     #[error(
-        "hidden-key sweep has {deposits} deposits and {withdrawals} withdrawals, more than settle accepts"
+        "v3 sweep has {deposits} deposits and {withdrawals} withdrawals, more than settle accepts"
     )]
     HiddenKeyPackageTooLarge {
         /// The number of deposits in the proposal.
@@ -645,18 +646,14 @@ pub enum Error {
         withdrawals: usize,
     },
 
-    /// A sweep proposal for a v1 or v2 signer set carried announcements.
-    #[error("custody key announcements in a sweep that does not use them")]
-    UnexpectedCustodyAnnouncements,
-
-    /// Hidden-key custody is active, but the settlement contracts do not
+    /// Signer UTXO rotation is active, but the settlement contracts do not
     /// hold the protocol yet, so no sweeps can be made.
     #[error("waiting for the hand-off to the settlement contracts")]
     HiddenKeyHandoffPending,
 
-    /// Hidden-key custody has not reached its activation height.
-    #[error("hidden-key custody is not active")]
-    HiddenKeyCustodyInactive,
+    /// Signer UTXO rotation has not reached its activation height.
+    #[error("signer UTXO rotation is not active")]
+    SignerKeyRotationInactive,
 
     /// A settlement contract deployment is not of a settlement contract,
     /// or names other addresses than the configured ones.
@@ -682,6 +679,27 @@ pub enum Error {
     /// a signers' UTXO.
     #[error("sbtc-settlement already has a signers' UTXO")]
     SettlementAlreadyInitialized,
+
+    /// A `rotate-keys` call of `sbtc-settlement` was proposed while the
+    /// registry holds the signer set for the current epoch.
+    #[error("the registry already holds the signer set for the current epoch")]
+    SettlementRotationNotDue,
+
+    /// A `rotate-keys` call of `sbtc-settlement` names other keys or
+    /// another threshold than the ones we compute.
+    #[error("unexpected settlement rotation {0:?}")]
+    UnexpectedSettlementRotation(Box<SettlementRotateKeys>),
+
+    /// Too few members of a new signer set sent recent readiness messages.
+    #[error(
+        "too few members of the new signer set are ready; ready: {num_ready}, required: {num_required}"
+    )]
+    SettlementRotationNotReady {
+        /// The number of members of the new signer set that are ready.
+        num_ready: usize,
+        /// The number of members of the new signer set that must be ready.
+        num_required: usize,
+    },
 
     /// A `settle` or `reject` call was proposed before this signer read
     /// an initialized `sbtc-settlement`.
@@ -722,11 +740,6 @@ pub enum Error {
         contract: PrincipalData,
     },
 
-    /// The role has no settlement contract, since it stays with
-    /// `sbtc-bootstrap-signers`.
-    #[error("the {0:?} role has no settlement contract")]
-    NoSettlementContractForRole(ProtocolRole),
-
     /// A role would move before its turn in the hand-off.
     #[error("the {0:?} role would move out of order")]
     RoleMovedOutOfOrder(ProtocolRole),
@@ -749,6 +762,10 @@ pub enum Error {
     /// The settlement data of a `settle` call is not a Clarity value.
     #[error("the settlement data of sweep {1} is not a Clarity value: {0}")]
     InvalidSettlementData(#[source] blockstack_lib::codec::Error, bitcoin::Txid),
+
+    /// Reconstructed settlement data differs from a sweep's OP_RETURN commitment.
+    #[error("settlement data does not match the commitment in sweep {0}")]
+    SettlementCommitmentMismatch(bitcoin::Txid),
 
     /// A `reject` call is for a withdrawal request that is not pending,
     /// or whose deadline is after the expiry height of `sbtc-settlement`.
@@ -775,42 +792,19 @@ pub enum Error {
     #[error("unexpected active protocol for the {0:?} role: {1:?}")]
     InvalidActiveProtocolResponse(ProtocolRole, Box<ClarityValue>),
 
-    /// Hidden-key custody is used but not configured.
-    #[error("hidden-key custody is not configured")]
-    HiddenKeyCustodyNotConfigured,
+    /// Signer UTXO rotation is used but not configured.
+    #[error("signer UTXO rotation is not configured")]
+    SignerKeyRotationNotConfigured,
 
-    /// A custody key does not belong to this signer or does not match its
+    /// A signer UTXO key does not belong to this signer or does not match its
     /// derivation.
-    #[error("custody key does not match this signer's key")]
-    CustodyKeyMismatch,
-
-    /// A sweep proposal's new key set leaves out this signer's key for
-    /// that package position.
-    #[error("the proposed key set leaves out this signer's key for {0}")]
-    OwnCustodyKeyMissing(sbtc::custody::CustodyKeyPath),
-
-    /// A custody key announcement came from a signer outside the set, was
-    /// relayed by another peer, or duplicates the signer's announcement.
-    #[error("invalid custody key announcement from {0}")]
-    CustodyAnnouncementSigner(PublicKey),
-
-    /// A custody key announcement is bound to a different signers' UTXO.
-    #[error("custody key announcement for the wrong outpoint {0}")]
-    CustodyAnnouncementOutpoint(bitcoin::OutPoint),
-
-    /// Fewer signers announced custody keys than a key set must have.
-    #[error("{announced} custody key announcements, {required} required")]
-    TooFewCustodyAnnouncements {
-        /// The number of announcements.
-        announced: usize,
-        /// The fewest keys a key set may have.
-        required: usize,
-    },
+    #[error("signer UTXO key does not match this signer's key")]
+    SignerUtxoKeyMismatch,
 
     /// A v3 signer set has no key set for its next signers' UTXO, because
-    /// it has not been built from the signers' announcements.
-    #[error("the next v3 signers' UTXO key set has not been built from announcements")]
-    MissingCustodyKeySet,
+    /// it has not been derived from the current registry keys.
+    #[error("the next v3 signers' UTXO key set has not been derived from registry keys")]
+    MissingSignerUtxoKeySet,
 
     /// A v3 sweep was built without the settlement context its
     /// `OP_RETURN` commits to, or a request's fee could not be assessed.

@@ -5893,6 +5893,25 @@ mod get_eligible_pending_withdrawal_requests {
         Some(height.into())
     }
 
+    fn p2pkh_recipient() -> model::ScriptPubKey {
+        let mut script = vec![0x76, 0xa9, 0x14];
+        script.extend_from_slice(&[0; 20]);
+        script.extend_from_slice(&[0x88, 0xac]);
+        model::ScriptPubKey::from_bytes(script)
+    }
+
+    fn p2wpkh_recipient() -> model::ScriptPubKey {
+        let mut script = vec![0x00, 0x14];
+        script.extend_from_slice(&[0; 20]);
+        model::ScriptPubKey::from_bytes(script)
+    }
+
+    fn p2tr_recipient() -> model::ScriptPubKey {
+        let mut script = vec![0x51, 0x20];
+        script.extend_from_slice(&[0; 32]);
+        model::ScriptPubKey::from_bytes(script)
+    }
+
     /// Creates [`WithdrawalSigner`]s for each vote in the provided slice,
     /// zipped together with the signer keys from the provided
     /// [`TestSignerSet`], and stores them in the database.
@@ -5933,6 +5952,7 @@ mod get_eligible_pending_withdrawal_requests {
         stacks_block: &StacksBlock,
         amount: u64,
         max_fee: u64,
+        recipient: model::ScriptPubKey,
     ) -> WithdrawalRequest {
         let withdrawal_request = WithdrawalRequest {
             request_id: next_request_id(),
@@ -5940,6 +5960,7 @@ mod get_eligible_pending_withdrawal_requests {
             bitcoin_block_height: bitcoin_block.block_height,
             amount,
             max_fee,
+            recipient,
             ..Faker.fake()
         };
 
@@ -6005,6 +6026,7 @@ mod get_eligible_pending_withdrawal_requests {
         signature_threshold: u16,
         sbtc_limits: SbtcLimits,
         amount: u64,
+        recipient: model::ScriptPubKey,
         num_approves: usize,
         num_expected_results: usize,
         expiry_window: u64,
@@ -6020,6 +6042,7 @@ mod get_eligible_pending_withdrawal_requests {
                 signature_threshold: 2,
                 sbtc_limits: SbtcLimits::unlimited(),
                 amount: 1_000,
+                recipient: p2pkh_recipient(),
                 num_approves: 3,
                 num_expected_results: 1,
                 expiry_window: 24,
@@ -6044,6 +6067,30 @@ mod get_eligible_pending_withdrawal_requests {
         num_expected_results: 1,
         ..Default::default()
     }; "amount_at_dust_limit_allowed")]
+    #[test_case(TestParams {
+        amount: 293,
+        recipient: p2wpkh_recipient(),
+        num_expected_results: 0,
+        ..Default::default()
+    }; "p2wpkh_below_dust_limit_skipped")]
+    #[test_case(TestParams {
+        amount: 294,
+        recipient: p2wpkh_recipient(),
+        num_expected_results: 1,
+        ..Default::default()
+    }; "p2wpkh_at_dust_limit_allowed")]
+    #[test_case(TestParams {
+        amount: 329,
+        recipient: p2tr_recipient(),
+        num_expected_results: 0,
+        ..Default::default()
+    }; "p2tr_below_dust_limit_skipped")]
+    #[test_case(TestParams {
+        amount: 330,
+        recipient: p2tr_recipient(),
+        num_expected_results: 1,
+        ..Default::default()
+    }; "p2tr_at_dust_limit_allowed")]
     #[test_case(TestParams {
         amount: 1_000,
         sbtc_limits: SbtcLimits::zero(),
@@ -6146,6 +6193,7 @@ mod get_eligible_pending_withdrawal_requests {
             stacks_chain_tip: &stacks_chain_tip,
             sbtc_limits: &params.sbtc_limits,
             withdrawal_finality_height: params.withdrawal_finality_height,
+            first_screened_request_id: None,
         };
 
         // Create a request below the dust limit.
@@ -6155,6 +6203,7 @@ mod get_eligible_pending_withdrawal_requests {
             stacks_chain.nth_block((*params.at_block_height).into()), // Here we can cast one height to another because in this test chains are 1 to 1.
             params.amount,
             1_000, // Max fee isn't validated here.
+            params.recipient,
         )
         .await;
 

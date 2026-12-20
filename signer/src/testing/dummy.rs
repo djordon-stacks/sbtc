@@ -24,6 +24,8 @@ use p256k1::scalar::Scalar;
 use polynomial::Polynomial;
 use rand::Rng;
 use rand::seq::IteratorRandom as _;
+use sbtc::signer_utxo_keys::EpochKeyAnnouncement;
+use sbtc::signer_utxo_keys::KeyEpoch;
 use secp256k1::ecdsa::RecoverableSignature;
 use stacks_common::address::AddressHashMode;
 use stacks_common::address::C32_ADDRESS_VERSION_TESTNET_MULTISIG;
@@ -77,6 +79,7 @@ use crate::stacks::contracts::AcceptWithdrawalV1;
 use crate::stacks::contracts::CompleteDepositV1;
 use crate::stacks::contracts::RejectWithdrawalV1;
 use crate::stacks::contracts::RotateKeysV1;
+use crate::stacks::contracts::SettlementRotateKeys;
 use crate::stacks::contracts::StxTransferV1;
 use crate::storage::model;
 use crate::storage::model::BitcoinBlockHash;
@@ -434,9 +437,11 @@ impl fake::Dummy<fake::Faker> for BitcoinSignatureResponse {
         let secret_key = secp256k1::SecretKey::new(rng);
         let keypair = secp256k1::Keypair::from_secret_key(secp256k1::SECP256K1, &secret_key);
         let message = secp256k1::Message::from_digest(request.sighash.to_byte_array());
+        let names_key: bool = fake::Faker.fake_with_rng(rng);
         Self {
             sighash: request.sighash,
             signature: secp256k1::SECP256K1.sign_schnorr_no_aux_rand(&message, &keypair),
+            public_key: names_key.then(|| keypair.public_key().into()),
         }
     }
 }
@@ -762,8 +767,21 @@ impl fake::Dummy<fake::Faker> for RotateKeysV1 {
         RotateKeysV1 {
             new_keys: config.fake_with_rng(rng),
             aggregate_key: config.fake_with_rng(rng),
-            deployer: address,
+            deployer: address.clone(),
             signatures_required: config.fake_with_rng(rng),
+        }
+    }
+}
+
+impl fake::Dummy<fake::Faker> for SettlementRotateKeys {
+    fn dummy_with_rng<R: rand::RngCore + ?Sized>(config: &fake::Faker, rng: &mut R) -> Self {
+        let public_key: PublicKey = config.fake_with_rng(rng);
+        let pubkey = stacks_common::util::secp256k1::Secp256k1PublicKey::from(&public_key);
+
+        SettlementRotateKeys {
+            new_keys: config.fake_with_rng(rng),
+            signatures_required: config.fake_with_rng(rng),
+            deployer: StacksAddress::p2pkh(false, &pubkey),
         }
     }
 }
@@ -826,42 +844,6 @@ impl fake::Dummy<fake::Faker> for BitcoinPreSignRequest {
             request_package: fake::vec![TxRequestIds; 0..20],
             fee_rate: config.fake_with_rng(rng),
             last_fees: Some(config.fake_with_rng::<Fees, _>(rng).into()),
-            announcements: (0..(0..4).fake_with_rng::<usize, _>(rng))
-                .map(|_| {
-                    config
-                        .fake_with_rng::<crate::message::CustodyKeyAnnouncement, _>(rng)
-                        .0
-                })
-                .collect(),
-        }
-    }
-}
-
-impl fake::Dummy<fake::Faker> for crate::message::CustodyKeyAnnouncement {
-    fn dummy_with_rng<R: rand::RngCore + ?Sized>(_: &fake::Faker, rng: &mut R) -> Self {
-        let network_key = secp256k1::SecretKey::new(rng);
-        let outpoint = OutPoint {
-            txid: txid(&Faker, rng),
-            vout: Faker.fake_with_rng(rng),
-        };
-        let seed = sbtc::custody::CustodySeed::from(Faker.fake_with_rng::<[u8; 32], _>(rng));
-        let height = Faker.fake_with_rng(rng);
-        let announcement =
-            sbtc::custody::CustodyKeyAnnouncement::from_seed(&network_key, &seed, outpoint, height)
-                .expect("BUG: package key derivation failed");
-        crate::message::CustodyKeyAnnouncement(announcement)
-    }
-}
-
-impl fake::Dummy<fake::Faker> for crate::message::CustodySignatureResponse {
-    fn dummy_with_rng<R: rand::RngCore + ?Sized>(_: &fake::Faker, rng: &mut R) -> Self {
-        let keypair = secp256k1::Keypair::new_global(rng);
-        let digest: [u8; 32] = Faker.fake_with_rng(rng);
-        let message = secp256k1::Message::from_digest(digest);
-        crate::message::CustodySignatureResponse {
-            sighash: bitcoin::TapSighash::from_byte_array(digest).into(),
-            public_key: keypair.public_key().into(),
-            signature: secp256k1::SECP256K1.sign_schnorr(&message, &keypair),
         }
     }
 }
@@ -875,9 +857,17 @@ impl fake::Dummy<fake::Faker> for BitcoinPreSignAck {
 impl fake::Dummy<fake::Faker> for RotationReadiness {
     fn dummy_with_rng<R: rand::Rng + ?Sized>(config: &fake::Faker, rng: &mut R) -> Self {
         let key_set_id: [u8; 32] = config.fake_with_rng(rng);
+        let has_epoch_key: bool = config.fake_with_rng(rng);
+        let epoch_key = has_epoch_key.then(|| {
+            let network_key = secp256k1::SecretKey::new(rng);
+            let epoch_key = secp256k1::SecretKey::new(rng);
+            let epoch = KeyEpoch::from_height(config.fake_with_rng(rng));
+            EpochKeyAnnouncement::new(&network_key, &epoch_key, epoch)
+        });
         RotationReadiness {
             key_set_id: key_set_id.into(),
             chain_tip_height: config.fake_with_rng(rng),
+            epoch_key,
         }
     }
 }

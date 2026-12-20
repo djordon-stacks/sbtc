@@ -42,29 +42,26 @@ pub enum Error {
         /// The maximum supported number of signing keys.
         max_signers: usize,
     },
-    /// A custody key set has an invalid threshold for its number of keys.
-    #[error("invalid custody threshold {signatures_required} for {signer_count} keys")]
-    InvalidCustodyThreshold {
+    /// A signer UTXO key set has an invalid threshold for its number of keys.
+    #[error("invalid signer UTXO threshold {signatures_required} for {signer_count} keys")]
+    InvalidSignerUtxoThreshold {
         /// The requested signing threshold.
         signatures_required: u16,
         /// The number of keys in the set.
         signer_count: usize,
     },
-    /// A custody key set contains the same key twice.
-    #[error("custody key set contains a duplicate key")]
-    DuplicateCustodyKey,
-    /// A custody signing script did not have the canonical form.
-    #[error("invalid custody signing script")]
-    InvalidCustodyScript,
+    /// A signer UTXO key set contains the same key twice.
+    #[error("signer UTXO key set contains a duplicate key")]
+    DuplicateSignerUtxoKey,
+    /// A signer UTXO signing script did not have the canonical form.
+    #[error("invalid signer UTXO signing script")]
+    InvalidSignerUtxoScript,
     /// BIP32 derivation failed.
     #[error("BIP32 derivation failed: {0}")]
     Bip32(#[source] bitcoin::bip32::Error),
-    /// A custody key announcement carried an invalid proof of possession.
-    #[error("invalid proof of possession for custody key {0}")]
+    /// A period Stacks key announcement carried an invalid proof of possession.
+    #[error("invalid proof of possession for epoch key {0}")]
     InvalidProofOfPossession(secp256k1::PublicKey),
-    /// A custody key announcement was not signed by the announcing signer.
-    #[error("invalid announcement signature from signer {0}")]
-    InvalidAnnouncementSignature(secp256k1::PublicKey),
     /// Settlement data has more deposits than `settle` takes.
     #[error("settlement data has {0} deposits, more than the {max} that settle takes", max = crate::settlement::MAX_SETTLEMENT_DEPOSITS)]
     TooManySettledDeposits(usize),

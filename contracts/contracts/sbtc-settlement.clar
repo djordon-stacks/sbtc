@@ -8,12 +8,10 @@
 ;; expired withdrawal requests in one call. Anyone can also `reject` an
 ;; expired withdrawal request.
 ;;
-;; This contract holds no registry role. sbtc-settlement-deposit and
-;; sbtc-settlement-withdrawal hold the deposit and withdrawal roles, and
-;; take calls only from this contract. Admin actions stay with the
-;; registry's signer principal: role changes and key rotations go through
-;; sbtc-bootstrap-signers, which keeps the governance role, and
-;; `set-signers-utxo` is here.
+;; This contract takes the governance role after the deposit and withdrawal
+;; roles move to their settlement contracts. Key rotations and later role
+;; changes then call the registry from here. The signer principal authorizes
+;; administrative calls.
 ;;
 ;; See contracts/SETTLEMENT.md for the sweep layout and the commitment.
 
@@ -34,6 +32,10 @@
 (define-constant ERR_OUTPUT_COUNT (err u705))
 ;; Output 1 of the sweep does not commit to the settlement data
 (define-constant ERR_COMMITMENT (err u706))
+;; The Bitcoin tip hash needed for the registry key is unavailable.
+(define-constant ERR_BURN_HASH (err u707))
+;; The signer key set or threshold is invalid.
+(define-constant ERR_SIGNER_KEYS (err u708))
 
 ;; protocol contract types
 (define-constant DEPOSIT_ROLE 0x01)
@@ -43,15 +45,27 @@
 ;; `<2 magic bytes> 0x03 <position> <count> <commitment>`.
 (define-constant COMMITMENT_VERSION 0x03)
 
+;; Stacks multisig addresses hash the Bitcoin P2SH redeem script.
+;; OP_1 through OP_16 are dedicated opcodes. Larger values are minimally
+;; encoded signed-magnitude script numbers; 128 needs a zero sign byte.
+(define-constant SMALL_SCRIPT_NUMBERS (list
+	0x00 0x51 0x52 0x53 0x54 0x55 0x56 0x57 0x58
+	0x59 0x5a 0x5b 0x5c 0x5d 0x5e 0x5f 0x60
+))
+
 ;; The index of each deposit and withdrawal in its settle event. `map`
 ;; stops at its shortest list, so it pairs these with the requests.
 (define-constant INDEXES (list
-	u0 u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u12 u13 u14 u15 u16 u17 u18 u19 u20
-	u21 u22 u23 u24 u25 u26 u27 u28 u29 u30 u31 u32 u33 u34 u35 u36 u37 u38
-	u39 u40 u41 u42 u43 u44 u45 u46 u47 u48 u49 u50 u51 u52 u53 u54 u55 u56
-	u57 u58 u59 u60 u61 u62 u63 u64 u65 u66 u67 u68 u69 u70 u71 u72 u73 u74
-	u75 u76 u77 u78 u79 u80 u81 u82 u83 u84 u85 u86 u87 u88 u89 u90 u91 u92
-	u93 u94 u95 u96 u97 u98 u99
+	u00 u01 u02 u03 u04 u05 u06 u07 u08 u09
+	u10 u11 u12 u13 u14 u15 u16 u17 u18 u19
+	u20 u21 u22 u23 u24 u25 u26 u27 u28 u29
+	u30 u31 u32 u33 u34 u35 u36 u37 u38 u39
+	u40 u41 u42 u43 u44 u45 u46 u47 u48 u49
+	u50 u51 u52 u53 u54 u55 u56 u57 u58 u59
+	u60 u61 u62 u63 u64 u65 u66 u67 u68 u69
+	u70 u71 u72 u73 u74 u75 u76 u77 u78 u79
+	u80 u81 u82 u83 u84 u85 u86 u87 u88 u89
+	u90 u91 u92 u93 u94 u95 u96 u97 u98 u99
 ))
 
 ;; Variables
@@ -61,6 +75,15 @@
 ;; `none` until `set-signers-utxo` is called. The txid is in the displayed
 ;; order.
 (define-data-var signers-utxo (optional { txid: (buff 32), vout: uint, height: uint, amount: uint }) none)
+
+;; Every successful rotation gets the next key-set number. A key set can
+;; occur at multiple numbers. The keys are the public inputs to the L1
+;; signing-key derivation.
+(define-data-var key-set-count uint u0)
+(define-map key-sets uint {
+	keys: (list 128 (buff 33)),
+	threshold: uint,
+})
 
 ;; The package of the last settled sweep: the sweep's position in it, the
 ;; number of sweeps in it, and the confirmation height of the signers'
@@ -75,6 +98,16 @@
 	{ position: u0, count: u1, root-height: u0 })
 
 ;; Read-only functions
+
+;; The number of successful rotations, which is also the latest set's ID.
+(define-read-only (get-key-set-count)
+	(var-get key-set-count)
+)
+
+;; Return the public keys and threshold registered at a rotation.
+(define-read-only (get-key-set (id uint))
+	(map-get? key-sets id)
+)
 
 ;; The state a successor contract takes over: the signers' UTXO with its
 ;; confirmation height and amount.
@@ -165,6 +198,137 @@
 )
 
 ;; Public functions
+
+;; Rotate the Stacks signer set and assign the next key-set number.
+;; Signers validate the PoX schedule and announced proofs before signing.
+;; The principal is derived here from the keys and threshold.
+(define-public (rotate-keys
+		(new-keys (list 128 (buff 33)))
+		(threshold uint)
+	)
+	(begin
+		(asserts! (is-eq tx-sender (contract-call? .sbtc-registry get-current-signer-principal)) ERR_UNAUTHORIZED)
+		(asserts! (and (> (len new-keys) u1)
+			(> threshold (/ (len new-keys) u2))
+			(<= threshold (len new-keys))) ERR_SIGNER_KEYS)
+		(let (
+				(new-signer-principal (try! (signer-keys-to-principal new-keys threshold)))
+				(registry-key (concat 0xff
+					(unwrap! (get-burn-block-info? header-hash burn-block-height) ERR_BURN_HASH)))
+			)
+			(try! (contract-call? .sbtc-registry rotate-keys
+				new-keys new-signer-principal registry-key threshold))
+			;; Move the old wallet's remaining STX in this same transaction.
+			;; A repeat rotation can keep the same principal; zero-value and
+			;; self-transfers are invalid, so skip both cases.
+			(let ((balance (stx-get-balance tx-sender)))
+				(if (and (not (is-eq tx-sender new-signer-principal)) (> balance u0))
+					(try! (stx-transfer? balance tx-sender new-signer-principal))
+					true))
+			(let ((id (+ (var-get key-set-count) u1)))
+				(map-set key-sets id {
+					keys: new-keys,
+					threshold: threshold,
+				})
+				(var-set key-set-count id)
+				(print {
+					topic: "rotate-keys",
+					key-set-id: id,
+					keys: new-keys,
+					threshold: threshold,
+				}))
+			(ok true)
+		)
+	)
+)
+
+(define-private (script-number (n uint))
+	(if (<= n u16)
+		(ok (unwrap! (element-at? SMALL_SCRIPT_NUMBERS n) ERR_SIGNER_KEYS))
+		(if (< n u128)
+			(ok (concat 0x01
+				(unwrap! (element-at?
+					(unwrap! (to-consensus-buff? n) ERR_SIGNER_KEYS)
+					u16) ERR_SIGNER_KEYS)))
+			(if (is-eq n u128) (ok 0x028000) ERR_SIGNER_KEYS)
+		)
+	)
+)
+
+;; The signer wallet sorts its compressed keys before constructing the
+;; multisig address. Strict order also rejects duplicate keys.
+(define-private (append-signer-key
+		(key (buff 33))
+		(state (response {
+			bytes: (buff 4352),
+			previous: (optional (buff 33)),
+		} uint)))
+	(let ((current (try! state)))
+		(asserts! (is-eq (len key) u33) ERR_SIGNER_KEYS)
+		(match (get previous current)
+			previous-key (asserts! (< previous-key key) ERR_SIGNER_KEYS)
+			true)
+		(ok {
+			bytes: (unwrap! (as-max-len?
+				(concat (get bytes current) 0x21 key)
+				u4352) ERR_SIGNER_KEYS),
+			previous: (some key),
+		})
+	)
+)
+
+(define-private (signer-keys-to-principal
+		(keys (list 128 (buff 33)))
+		(threshold uint))
+	(let (
+			(key-bytes (get bytes (try! (fold append-signer-key keys
+				(ok { bytes: 0x, previous: none })))))
+			(script (concat
+				(try! (script-number threshold))
+				key-bytes
+				(try! (script-number (len keys)))
+				0xae))
+		)
+		(match (principal-construct?
+				(if is-in-mainnet 0x14 0x15)
+				(hash160 script))
+			principal (ok principal)
+			error ERR_SIGNER_KEYS)
+	)
+)
+
+;; Change a registry role after this contract takes governance. The signer
+;; principal authorizes the target role and contract.
+(define-public (update-protocol-contract (contract-type (buff 1)) (contract-address principal))
+	(begin
+		(asserts! (is-eq tx-sender (contract-call? .sbtc-registry get-current-signer-principal)) ERR_UNAUTHORIZED)
+		(contract-call? .sbtc-registry update-protocol-contract contract-type contract-address)
+	)
+)
+
+;; Update the token metadata after this contract takes governance. The
+;; token checks that contract-caller holds the governance role (0x00), and
+;; the current signer principal must authorize each call.
+(define-public (set-token-name (new-name (string-ascii 32)))
+	(begin
+		(asserts! (is-eq tx-sender (contract-call? .sbtc-registry get-current-signer-principal)) ERR_UNAUTHORIZED)
+		(contract-call? .sbtc-token protocol-set-name new-name 0x00)
+	)
+)
+
+(define-public (set-token-symbol (new-symbol (string-ascii 10)))
+	(begin
+		(asserts! (is-eq tx-sender (contract-call? .sbtc-registry get-current-signer-principal)) ERR_UNAUTHORIZED)
+		(contract-call? .sbtc-token protocol-set-symbol new-symbol 0x00)
+	)
+)
+
+(define-public (set-token-uri (new-uri (optional (string-utf8 256))))
+	(begin
+		(asserts! (is-eq tx-sender (contract-call? .sbtc-registry get-current-signer-principal)) ERR_UNAUTHORIZED)
+		(contract-call? .sbtc-token protocol-set-token-uri new-uri 0x00)
+	)
+)
 
 ;; Set the signers' UTXO: the outpoint that the next sweep spends in input
 ;; 0, its confirmation height and its amount. The next sweep starts a

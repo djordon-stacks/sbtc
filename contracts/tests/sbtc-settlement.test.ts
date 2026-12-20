@@ -8,6 +8,9 @@ import {
   txOk,
 } from "@clarigen/test";
 import { hex } from "@scure/base";
+import * as secp256k1 from "@noble/secp256k1";
+import { hash160 as bitcoinHash160 } from "@scure/btc-signer/utils.js";
+import { c32address } from "c32check";
 import { OutScript } from "@scure/btc-signer";
 import { Cl } from "@stacks/transactions";
 import { describe, expect, test } from "vitest";
@@ -19,6 +22,7 @@ import {
   BtcOutput,
   charlie,
   concatBytes,
+  constructMultisigAddress,
   deployer,
   deposit,
   errors,
@@ -26,6 +30,7 @@ import {
   headerWith,
   randomBytes,
   randomPublicKey,
+  randomPublicKeys,
   registry,
   serializeTx,
   settlement,
@@ -53,6 +58,7 @@ type Utxo = { txid: Uint8Array; vout: bigint; height: bigint; amount: bigint };
 /** The amount of the signers' UTXO that `setSignersUtxo` stores */
 const initialAmount = 1_000_000n;
 
+const governanceRole = new Uint8Array([0]);
 const depositRole = new Uint8Array([1]);
 const withdrawalRole = new Uint8Array([2]);
 
@@ -205,11 +211,12 @@ function initialize(height = BigInt(simnet.burnBlockHeight)) {
   return utxo;
 }
 
-/** Hand the deposit and withdrawal roles to the new contracts */
+/** Hand deposit, withdrawal, and governance to the settlement contracts */
 function handOffRoles() {
   for (const [role, contract] of [
     [depositRole, settlementDeposit.identifier],
     [withdrawalRole, settlementWithdrawal.identifier],
+    [governanceRole, settlement.identifier],
   ] as const) {
     txOk(
       signers.updateProtocolContractWrapper({
@@ -347,6 +354,178 @@ describe("set-signers-utxo", () => {
   });
 });
 
+describe("token metadata governance", () => {
+  test("only the current signer principal can update metadata after governance handoff", () => {
+    expect(txErr(settlement.setTokenName("new sBTC"), alice).value).toEqual(
+      errors.settlement.ERR_UNAUTHORIZED,
+    );
+    // The token must also recognize the settlement contract as governance.
+    expect(txErr(settlement.setTokenName("new sBTC"), deployer).value).toEqual(
+      errors.registry.ERR_UNAUTHORIZED,
+    );
+    txOk(signers.updateProtocolContractWrapper(governanceRole, settlement.identifier), deployer);
+
+    expect(txErr(settlement.setTokenName("bad name"), alice).value).toEqual(
+      errors.settlement.ERR_UNAUTHORIZED,
+    );
+    expect(txErr(token.protocolSetName({
+      newName: "bad name", contractFlag: governanceRole,
+    }), deployer).value).toEqual(errors.registry.ERR_UNAUTHORIZED);
+
+    expect(txOk(settlement.setTokenName("new sBTC"), deployer).value).toBe(true);
+    expect(txOk(settlement.setTokenSymbol("NSBTC"), deployer).value).toBe(true);
+    expect(txOk(settlement.setTokenUri("https://example.org/sbtc"), deployer).value).toBe(true);
+    expect(rov(token.getName()).value).toEqual("new sBTC");
+    expect(rov(token.getSymbol()).value).toEqual("NSBTC");
+    expect(rov(token.getTokenUri()).value).toEqual("https://example.org/sbtc");
+
+    expect(txOk(settlement.setTokenUri(null), deployer).value).toBe(true);
+    expect(rov(token.getTokenUri()).value).toBeNull();
+  });
+});
+
+describe("key sets", () => {
+  test("numbers rotations and permits the same keys at different numbers", () => {
+    const { burnHash } = getCurrentBurnInfo();
+    const newKeys = randomPublicKeys(3).sort((a, b) =>
+      hex.encode(a).localeCompare(hex.encode(b)));
+    const rotate = () =>
+      settlement.rotateKeys({ newKeys, threshold: 2n });
+
+    expect(txErr(rotate(), bob).value).toEqual(
+      errors.settlement.ERR_UNAUTHORIZED,
+    );
+    expect(rov(settlement.getKeySetCount())).toEqual(0n);
+    expect(rov(settlement.getKeySet(0n))).toBeNull();
+    txOk(signers.updateProtocolContractWrapper(governanceRole, settlement.identifier), deployer);
+    expect(rov(registry.getActiveProtocol(governanceRole))).toEqual(settlement.identifier);
+    expect(txErr(settlement.rotateKeys({
+      newKeys,
+      threshold: 1n,
+    }), deployer).value).toEqual(errors.settlement.ERR_SIGNER_KEYS);
+
+    const stxBalance = (principal: string) =>
+      simnet.getAssetsMap().get("STX")?.get(principal) ?? 0n;
+    const oldBalance = stxBalance(deployer);
+    expect(oldBalance).toBeGreaterThan(0n);
+    expect(txOk(rotate(), deployer).value).toBe(true);
+    expect(rov(settlement.getKeySetCount())).toEqual(1n);
+    expect(rov(settlement.getKeySet(1n))).toEqual({
+      keys: newKeys,
+      threshold: 2n,
+    });
+    expect(rov(registry.getCurrentSignerData()).currentSignerSet).toEqual(newKeys);
+    expect(rov(registry.getCurrentAggregatePubkey()))
+      .toEqual(concatBytes(new Uint8Array([0xff]), burnHash));
+
+    const currentSigner = rov(registry.getCurrentSignerPrincipal());
+    expect(currentSigner).toEqual(constructMultisigAddress(newKeys, 2n));
+    expect(stxBalance(deployer)).toBe(0n);
+    expect(stxBalance(currentSigner)).toBe(oldBalance);
+    expect(txErr(rotate(), currentSigner).value).toEqual(
+      errors.registry.ERR_AGG_PUBKEY_REPLAY,
+    );
+    expect(rov(settlement.getKeySetCount())).toEqual(1n);
+
+    simnet.mineEmptyBlocks(1);
+    const nextHash = getCurrentBurnInfo().burnHash;
+    expect(txOk(rotate(), currentSigner).value).toBe(true);
+    expect(rov(settlement.getKeySetCount())).toEqual(2n);
+    expect(stxBalance(currentSigner)).toBe(oldBalance);
+    expect(rov(registry.getCurrentAggregatePubkey()))
+      .toEqual(concatBytes(new Uint8Array([0xff]), nextHash));
+    expect(rov(settlement.getKeySet(2n))).toEqual({
+      keys: newKeys,
+      threshold: 2n,
+    });
+
+    simnet.mineEmptyBlocks(1);
+    const replacementKeys = randomPublicKeys(3).sort((a, b) =>
+      hex.encode(a).localeCompare(hex.encode(b)));
+    expect(txOk(settlement.rotateKeys({
+      newKeys: replacementKeys,
+      threshold: 2n,
+    }), currentSigner).value).toBe(true);
+    expect(rov(settlement.getKeySetCount())).toEqual(3n);
+    expect(rov(settlement.getKeySet(2n))).toEqual({
+      keys: newKeys,
+      threshold: 2n,
+    });
+    expect(rov(settlement.getKeySet(3n))).toEqual({
+      keys: replacementKeys,
+      threshold: 2n,
+    });
+    const replacementSigner = rov(registry.getCurrentSignerPrincipal());
+    expect(replacementSigner).toEqual(constructMultisigAddress(replacementKeys, 2n));
+    expect(stxBalance(currentSigner)).toBe(0n);
+    expect(stxBalance(replacementSigner)).toBe(oldBalance);
+  });
+
+  const scriptNumber = (n: number) =>
+    n <= 16
+      ? new Uint8Array([0x50 + n])
+      : n < 128
+        ? new Uint8Array([1, n])
+        : new Uint8Array([2, 0x80, 0]);
+  const principalFromScript = (keys: Uint8Array[], threshold: number) => {
+    const script = concatBytes(
+      scriptNumber(threshold),
+      ...keys.map(key => concatBytes(new Uint8Array([33]), key)),
+      scriptNumber(keys.length),
+      new Uint8Array([0xae]),
+    );
+    return c32address(0x15, hex.encode(bitcoinHash160(script)));
+  };
+
+  test.each([
+    [16, 16],
+    [17, 17],
+    [127, 65],
+    [128, 128],
+  ])("derives the wallet principal for %i keys and threshold %i", (count, threshold) => {
+    const keys = randomPublicKeys(count).sort((a, b) =>
+      hex.encode(a).localeCompare(hex.encode(b)));
+    txOk(signers.updateProtocolContractWrapper(governanceRole, settlement.identifier), deployer);
+    txOk(settlement.rotateKeys({
+      newKeys: keys,
+      threshold: BigInt(threshold),
+    }), deployer);
+    expect(rov(registry.getCurrentSignerPrincipal()))
+      .toEqual(principalFromScript(keys, threshold));
+  });
+
+  test.each([
+    [17, "SNA4M6FXZNYKFBV08Z7NGEBNDSAVC5RCAQ5A64KZ"],
+    [128, "SN6X3HY1QXGRWQHQQ1N4RQP10RPZB0Z7X6CQWHH7"],
+  ])("matches the Rust SignerWallet fixture for %i keys", (count, expected) => {
+    const keys = Array.from({ length: count }, (_, index) =>
+      secp256k1.getPublicKey(new Uint8Array(32).fill(index + 1), true))
+      .sort((a, b) => hex.encode(a).localeCompare(hex.encode(b)));
+    txOk(signers.updateProtocolContractWrapper(governanceRole, settlement.identifier), deployer);
+    txOk(settlement.rotateKeys({
+      newKeys: keys,
+      threshold: BigInt(count),
+    }), deployer);
+    expect(principalFromScript(keys, count)).toEqual(expected);
+    expect(rov(registry.getCurrentSignerPrincipal())).toEqual(expected);
+  });
+
+  test("rejects unsorted and duplicate signer keys", () => {
+    const keys = randomPublicKeys(3).sort((a, b) =>
+      hex.encode(a).localeCompare(hex.encode(b)));
+    txOk(signers.updateProtocolContractWrapper(governanceRole, settlement.identifier), deployer);
+    const rotate = (newKeys: Uint8Array[]) => settlement.rotateKeys({
+      newKeys,
+      threshold: 2n,
+    });
+    expect(txErr(rotate([...keys].reverse()), deployer).value)
+      .toEqual(errors.settlement.ERR_SIGNER_KEYS);
+    expect(txErr(rotate([keys[0]!, keys[0]!, keys[2]!]), deployer).value)
+      .toEqual(errors.settlement.ERR_SIGNER_KEYS);
+    txOk(rotate(keys), deployer);
+  });
+});
+
 describe("before the handoff", () => {
   test("settle fails before the signers' UTXO is set", () => {
     const data = newSettlement();
@@ -411,10 +590,9 @@ describe("before the handoff", () => {
   test("settle and reject fail once a role moves away", () => {
     const utxo = setup({ funded: 100_000n });
     const { id } = requestWithdrawal();
-    // The signer principal keeps the governance role, and moves the
-    // deposit role back
+    // The settlement contract now holds governance and moves deposit back.
     txOk(
-      signers.updateProtocolContractWrapper(depositRole, deposit.identifier),
+      settlement.updateProtocolContract(depositRole, deposit.identifier),
       deployer,
     );
     const data = newSettlement({ deposits: [newDeposit()] });
@@ -1029,6 +1207,163 @@ describe("withdrawals", () => {
     );
   });
 
+  test("updates the withdrawal blocklist and records the checked Bitcoin height", () => {
+    setup({ funded: 50_000n });
+    const { burnHeight } = getCurrentBurnInfo();
+    const otherRecipient = {
+      version: new Uint8Array([6]),
+      hashbytes: randomBytes(32),
+    };
+    const update = (
+      additions: typeof alicePoxAddr[],
+      removals: typeof alicePoxAddr[],
+      bitcoinHeight = burnHeight,
+    ) => settlementWithdrawal.updateBlockedRecipients({
+      additions, removals, bitcoinHeight,
+    });
+    const request = () =>
+      settlementWithdrawal.initiateWithdrawalRequest({
+        amount: 10_000n,
+        recipient: alicePoxAddr,
+        maxFee: 1_000n,
+      });
+
+    expect(txErr(update([alicePoxAddr], []), bob).value).toEqual(
+      errors.settlementWithdrawal.ERR_BLOCKLIST_CALLER,
+    );
+    expect(txErr(update([alicePoxAddr], [], burnHeight + 1), deployer).value)
+      .toEqual(errors.settlementWithdrawal.ERR_BLOCKLIST_HEIGHT);
+    expect(rov(settlementWithdrawal.getBlocklistBitcoinHeight())).toEqual(0n);
+
+    txOk(update([alicePoxAddr, otherRecipient], []), deployer);
+    expect(rov(settlementWithdrawal.getBlocklistBitcoinHeight())).toEqual(BigInt(burnHeight));
+    expect(rov(settlementWithdrawal.isBlockedRecipient(alicePoxAddr))).toBe(true);
+    expect(txErr(request(), alice).value).toEqual(
+      errors.settlementWithdrawal.ERR_BLOCKED_RECIPIENT,
+    );
+    expect(balance(alice)).toEqual(50_000n);
+
+    const firstPage = rovOk(settlementWithdrawal.getBlockedRecipients(null));
+    expect(firstPage.recipients).toEqual([alicePoxAddr, otherRecipient]);
+    expect(firstPage.next).toBeNull();
+
+    // Retried changes are harmless; removals run before additions.
+    txOk(update([otherRecipient, otherRecipient], [alicePoxAddr, otherRecipient]), deployer);
+    expect(rov(settlementWithdrawal.isBlockedRecipient(alicePoxAddr))).toBe(false);
+    expect(rov(settlementWithdrawal.isBlockedRecipient(otherRecipient))).toBe(true);
+    expect(rovOk(settlementWithdrawal.getBlockedRecipients(null)).recipients)
+      .toEqual([otherRecipient]);
+    txOk(request(), alice);
+
+    txOk(update([], [otherRecipient, otherRecipient]), deployer);
+    expect(rov(settlementWithdrawal.isBlockedRecipient(otherRecipient))).toBe(false);
+    expect(rovOk(settlementWithdrawal.getBlockedRecipients(null)).recipients).toEqual([]);
+    txOk(update([], []), deployer);
+    expect(rov(settlementWithdrawal.getBlocklistBitcoinHeight())).toEqual(BigInt(burnHeight));
+  });
+
+  test("splices head, middle, and tail while preserving pagination order", () => {
+    setup();
+    const { burnHeight } = getCurrentBurnInfo();
+    const recipients = Array.from({ length: 205 }, (_, i) => {
+      const hashbytes = new Uint8Array(32);
+      hashbytes[0] = i & 255;
+      hashbytes[1] = i >> 8;
+      return { version: new Uint8Array([6]), hashbytes };
+    });
+    const update = (additions: typeof recipients, removals: typeof recipients) =>
+      settlementWithdrawal.updateBlockedRecipients({
+        additions, removals, bitcoinHeight: burnHeight,
+      });
+    txOk(update(recipients, []), deployer);
+    const collect = () => {
+      type Recipient = { version: Uint8Array; hashbytes: Uint8Array };
+      const all: Recipient[] = [];
+      let cursor: Recipient | null = null;
+      do {
+        const page: { recipients: Recipient[]; next: Recipient | null } =
+          rovOk(settlementWithdrawal.getBlockedRecipients(cursor));
+        all.push(...page.recipients);
+        cursor = page.next;
+      } while (cursor !== null);
+      return all;
+    };
+    expect(collect()).toEqual(recipients);
+
+    txOk(update([], [recipients[0]!, recipients[100]!, recipients[204]!]), deployer);
+    const expected = recipients.filter((_, i) => ![0, 100, 204].includes(i));
+    expect(collect()).toEqual(expected);
+    txOk(update([recipients[100]!], []), deployer);
+    expect(collect()).toEqual([...expected, recipients[100]!]);
+  });
+
+  test("records a new Bitcoin height even when the blocklist is unchanged", () => {
+    setup();
+    const { burnHeight } = getCurrentBurnInfo();
+    txOk(settlementWithdrawal.updateBlockedRecipients({
+      additions: [alicePoxAddr], removals: [], bitcoinHeight: burnHeight,
+    }), deployer);
+    simnet.mineEmptyBlocks(1);
+    const nextHeight = simnet.burnBlockHeight;
+    txOk(settlementWithdrawal.updateBlockedRecipients({
+      additions: [], removals: [], bitcoinHeight: nextHeight,
+    }), deployer);
+    expect(rov(settlementWithdrawal.getBlocklistBitcoinHeight())).toEqual(BigInt(nextHeight));
+    expect(txErr(settlementWithdrawal.updateBlockedRecipients({
+      additions: [], removals: [], bitcoinHeight: burnHeight,
+    }), deployer).value).toEqual(errors.settlementWithdrawal.ERR_BLOCKLIST_HEIGHT);
+    expect(rov(settlementWithdrawal.isBlockedRecipient(alicePoxAddr))).toBe(true);
+  });
+
+  test("records the first request made after the first blocklist update", () => {
+    setup({ funded: 50_000n });
+    const request = () =>
+      txOk(settlementWithdrawal.initiateWithdrawalRequest({
+        amount: 10_000n,
+        recipient: alicePoxAddr,
+        maxFee: 1_000n,
+      }), alice).value;
+
+    // A request before the blocklist is set is not screened.
+    request();
+    expect(rov(settlementWithdrawal.getFirstScreenedRequest())).toBeNull();
+    expect(txErr(settlementWithdrawal.updateBlockedRecipients({
+      additions: [], removals: [], bitcoinHeight: 0n,
+    }), deployer).value).toEqual(errors.settlementWithdrawal.ERR_BLOCKLIST_HEIGHT);
+
+    const { burnHeight } = getCurrentBurnInfo();
+    txOk(settlementWithdrawal.updateBlockedRecipients({
+      additions: [], removals: [], bitcoinHeight: burnHeight,
+    }), deployer);
+    expect(rov(settlementWithdrawal.getFirstScreenedRequest())).toBeNull();
+
+    const first = request();
+    const recorded = {
+      requestId: first,
+      bitcoinHeight: BigInt(simnet.burnBlockHeight),
+    };
+    expect(rov(settlementWithdrawal.getFirstScreenedRequest())).toEqual(recorded);
+    request();
+    expect(rov(settlementWithdrawal.getFirstScreenedRequest())).toEqual(recorded);
+  });
+
+  test("can load an OFAC-sized blocklist in one call", () => {
+    setup();
+    const { burnHeight } = getCurrentBurnInfo();
+    const recipients = Array.from({ length: 535 }, (_, i) => {
+      const hashbytes = new Uint8Array(32);
+      hashbytes[0] = i & 255;
+      hashbytes[1] = i >> 8;
+      return { version: new Uint8Array([6]), hashbytes };
+    });
+    txOk(settlementWithdrawal.updateBlockedRecipients({
+      additions: recipients, removals: [], bitcoinHeight: burnHeight,
+    }), deployer);
+    expect(rov(settlementWithdrawal.isBlockedRecipient(recipients[0]!))).toBe(true);
+    expect(rov(settlementWithdrawal.isBlockedRecipient(recipients[534]!))).toBe(true);
+    expect(rov(settlementWithdrawal.getBlocklistBitcoinHeight())).toEqual(BigInt(burnHeight));
+  });
+
   test("users can request withdrawals with validated recipients", () => {
     setup({ funded: 100_000n });
     expect(
@@ -1036,7 +1371,7 @@ describe("withdrawals", () => {
         settlementWithdrawal.initiateWithdrawalRequest({
           amount: 10_000n,
           recipient: {
-            version: new Uint8Array([7]),
+            version: new Uint8Array([8]),
             hashbytes: randomBytes(32),
           },
           maxFee: 10n,
@@ -1438,6 +1773,7 @@ describe("withdrawal minimums", () => {
   const p2wpkh = { version: new Uint8Array([4]), hashbytes: randomBytes(20) };
   const p2sh = { version: new Uint8Array([1]), hashbytes: randomBytes(20) };
   const p2tr = { version: new Uint8Array([6]), hashbytes: randomBytes(32) };
+  const p2mr = { version: new Uint8Array([7]), hashbytes: randomBytes(32) };
   const p2wsh = { version: new Uint8Array([5]), hashbytes: randomBytes(32) };
 
   function request(
@@ -1473,6 +1809,7 @@ describe("withdrawal minimums", () => {
       [p2wpkh, 294n],
       [p2wsh, 330n],
       [p2tr, 330n],
+      [p2mr, 330n],
     ] as const) {
       expect(rov(settlementWithdrawal.getMinAmount(recipient.version))).toEqual(
         minimum,
@@ -1557,11 +1894,14 @@ describe("recipient scripts", () => {
     expect(
       rov(settlementWithdrawal.recipientScript(recipient(6, outputKey))),
     ).toEqual(OutScript.encode({ type: "tr", pubkey: outputKey }));
+    expect(
+      rov(settlementWithdrawal.recipientScript(recipient(7, hash32))),
+    ).toEqual(concatBytes(new Uint8Array([0x52, 0x20]), hash32));
   });
 
   test("returns none for unknown versions and wrong lengths", () => {
     expect(
-      rov(settlementWithdrawal.recipientScript(recipient(7, randomBytes(32)))),
+      rov(settlementWithdrawal.recipientScript(recipient(8, randomBytes(32)))),
     ).toBeNull();
     expect(
       rov(settlementWithdrawal.recipientScript(recipient(0, randomBytes(32)))),
@@ -1574,6 +1914,9 @@ describe("recipient scripts", () => {
     ).toBeNull();
     expect(
       rov(settlementWithdrawal.recipientScript(recipient(6, randomBytes(31)))),
+    ).toBeNull();
+    expect(
+      rov(settlementWithdrawal.recipientScript(recipient(7, randomBytes(31)))),
     ).toBeNull();
   });
 });

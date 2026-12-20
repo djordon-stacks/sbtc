@@ -123,8 +123,16 @@ pub trait Context: Clone + Sync + Send {
     /// rely on what is in the registry since all signers see that at the
     /// same time yielding a more stable and predictable coordinator
     /// selection process.
+    ///
+    /// Once rotations go through `sbtc-settlement`, the registry holds
+    /// epoch keys, which are not network keys, so we use the bootstrap
+    /// signing set. A rotation needs every signer in it to agree on it.
     fn coordinator_signer_set(&self) -> BTreeSet<PublicKey> {
-        let default_signer_set = || self.config().signer.bootstrap_signing_set.clone();
+        let config = &self.config().signer;
+        let default_signer_set = || config.bootstrap_signing_set.clone();
+        if config.signer_key_rotation.is_some() && self.state().settlement_active() {
+            return default_signer_set();
+        }
 
         self.state()
             .registry_signer_set_info()

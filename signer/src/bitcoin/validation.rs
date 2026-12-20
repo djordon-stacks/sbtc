@@ -21,15 +21,13 @@ use crate::bitcoin::rpc::assess_mempool_sweep_transaction_fees;
 use crate::bitcoin::utxo::BitcoinSignerSet;
 use crate::bitcoin::utxo::DepositSigningKey;
 use crate::bitcoin::utxo::FeeAssessment;
-use crate::bitcoin::utxo::SettlementContext;
 use crate::bitcoin::utxo::SignerBtcState;
-use crate::bitcoin::utxo::SignerUtxoKeySet;
 use crate::context::Context;
 use crate::context::SbtcLimits;
-use crate::custody;
 use crate::error::Error;
 use crate::keys::PublicKey;
 use crate::message::BitcoinPreSignRequest;
+use crate::signer_utxo_keys::registry_private_key;
 use crate::storage::DbRead as _;
 use crate::storage::model::BitcoinBlockHash;
 use crate::storage::model::BitcoinBlockHeight;
@@ -43,11 +41,10 @@ use crate::storage::model::SignerVotes;
 use crate::storage::model::StacksPrincipal;
 use crate::storage::model::TaprootScriptHash;
 use sbtc::SignerKeySet;
-use sbtc::custody::CUSTODY_PACKAGE_POSITIONS;
-use sbtc::custody::CustodyKeyPath;
+use sbtc::derive_signing_public_key;
 use sbtc::settlement::MAX_SETTLEMENT_DEPOSITS;
 use sbtc::settlement::MAX_SETTLEMENT_WITHDRAWALS;
-use sbtc::settlement::SettlementData;
+use sbtc::signer_utxo_keys::SIGNER_UTXO_PACKAGE_POSITIONS;
 
 use super::utxo::DepositRequest;
 use super::utxo::InputSigners;
@@ -158,7 +155,12 @@ impl BitcoinPreSignRequest {
             .iter()
             .any(|x| x.deposits.is_empty() && x.withdrawals.is_empty());
 
-        if no_requests || self.request_package.is_empty() {
+        if self.request_package.is_empty()
+            || (no_requests
+                && (self.request_package.len() != 1
+                    || !self.request_package[0].deposits.is_empty()
+                    || !self.request_package[0].withdrawals.is_empty()))
+        {
             return Err(Error::PreSignContainsNoRequests);
         }
 
@@ -246,16 +248,24 @@ impl BitcoinPreSignRequest {
                     qualified_id,
                     &btc_ctx.signer_public_key,
                 );
-                let Some(report) = report.await? else {
+                let Some(mut report) = report.await? else {
                     return Err(WithdrawalValidationResult::Unknown.into_error(btc_ctx));
                 };
 
-                let votes = db
-                    .get_withdrawal_request_signer_votes(
-                        qualified_id,
-                        btc_ctx.signer_set.signer_public_keys(),
-                    )
-                    .await?;
+                // The blocklist of sbtc-settlement-withdrawal screened this
+                // request, which stands in for the signers' votes, so the
+                // signers do not vote on it.
+                let votes: SignerVotes =
+                    if ctx.state().is_screened_withdrawal(qualified_id.request_id) {
+                        report.is_accepted = Some(true);
+                        SignerVotes::from(Vec::new())
+                    } else {
+                        db.get_withdrawal_request_signer_votes(
+                            qualified_id,
+                            btc_ctx.signer_set.signer_public_keys(),
+                        )
+                        .await?
+                    };
 
                 cache
                     .withdrawal_reports
@@ -343,14 +353,18 @@ impl BitcoinPreSignRequest {
         let last_fees =
             assess_mempool_sweep_transaction_fees(&bitcoin_client, &signer_utxo).await?;
 
-        // A hidden-key package locks each transaction's new signers' UTXO
-        // with the keys that the signers announced for its position in a
-        // package spending this UTXO at this height, and each transaction
-        // commits to its settlement data in its OP_RETURN.
+        // Settlement sweeps lock the next signers' UTXO to the public
+        // `/0/0` children of the registry keys.
         let mut signer_set = btc_ctx.signer_set.clone();
-        let mut settlement = None;
-        if let BitcoinSignerSet::V3 { .. } = &btc_ctx.signer_set {
-            if self.request_package.len() > CUSTODY_PACKAGE_POSITIONS {
+        let settlement = signer_set
+            .load_settlement(ctx, btc_ctx.chain_tip_height)
+            .await?
+            .map(|mut settlement| {
+                settlement.count = self.request_package.len();
+                settlement
+            });
+        if let Some(settlement) = &settlement {
+            if self.request_package.len() > SIGNER_UTXO_PACKAGE_POSITIONS {
                 return Err(Error::HiddenKeyPackageLength(self.request_package.len()));
             }
             for requests in &self.request_package {
@@ -363,39 +377,28 @@ impl BitcoinPreSignRequest {
                     });
                 }
             }
-            if let SignerUtxoKeySet::V3(input_key_set) = &signer_utxo.key_set {
-                custody::recover_input_key(ctx, &signer_utxo.outpoint, input_key_set).await?;
-            }
-            let height = *btc_ctx.chain_tip_height;
-            let (custody_signers, custody_signatures_required) = custody::custody_signer_set(ctx);
-            let positions = custody::resolve_announcements(
-                &self.announcements,
-                &signer_utxo.outpoint,
-                height,
-                &custody_signers,
-                custody_signatures_required,
-            )?;
-            // We check our key at every position the package uses before
-            // signing any of it, since signing a transaction reveals the
-            // keys of the one before it.
-            let path = CustodyKeyPath {
-                outpoint: signer_utxo.outpoint,
-                height,
-                position: 0,
+            // Only lock funds to a key set that we can sign for.
+            let key_set = &settlement.key_set;
+            let is_member = |key: &PublicKey| {
+                let bitcoin_key = derive_signing_public_key((*key).into());
+                key_set.public_keys().contains(&bitcoin_key)
             };
-            for (key_set, position) in positions.iter().zip(0..).take(self.request_package.len()) {
-                custody::check_own_key(ctx, key_set, path.at_position(position)).await?;
-            }
-            signer_set.set_custody_output(positions[0].clone());
-            let mut context = SettlementContext::new(height, positions, self.announcements.clone());
-            // Each transaction's OP_RETURN says how many the package has.
-            context.count = self.request_package.len();
-            settlement = Some(context);
-        } else if !self.announcements.is_empty() {
-            return Err(Error::UnexpectedCustodyAnnouncements);
+            registry_private_key(
+                ctx,
+                ctx.config().signer.private_key,
+                btc_ctx.chain_tip_height,
+                is_member,
+            )
+            .await?;
         }
 
         let output_key_set = signer_set.output_key_set()?;
+        let empty_rotation = self.request_package.len() == 1
+            && self.request_package[0].deposits.is_empty()
+            && self.request_package[0].withdrawals.is_empty();
+        if empty_rotation && (settlement.is_none() || signer_utxo.key_set == output_key_set) {
+            return Err(Error::PreSignContainsNoRequests);
+        }
         let op_return_version = if settlement.is_some() {
             OpReturnVersion::V3
         } else {
@@ -473,11 +476,6 @@ impl BitcoinPreSignRequest {
         let mut signer_state = signer_state;
         let tx = reports.create_transaction()?;
         let sighashes = tx.construct_digests()?;
-        let settlement = match signer_state.settlement {
-            Some(_) => Some(tx.settlement_data()?),
-            None => None,
-        };
-
         signer_state.advance(&tx);
         let out = BitcoinTxValidationData {
             signer_sighash: sighashes.signer_sighash(),
@@ -489,7 +487,6 @@ impl BitcoinPreSignRequest {
             chain_tip_height: btc_ctx.chain_tip_height,
             withdrawal_finality_height: btc_ctx.withdrawal_finality_height,
             sbtc_limits: ctx.state().get_current_limits(),
-            settlement,
         };
 
         Ok((out, signer_state))
@@ -521,8 +518,6 @@ pub struct BitcoinTxValidationData {
     pub withdrawal_finality_height: Option<BitcoinBlockHeight>,
     /// The current sBTC limits.
     pub sbtc_limits: SbtcLimits,
-    /// The settlement data that a hidden-key sweep commits to.
-    pub settlement: Option<SettlementData>,
 }
 
 impl BitcoinTxValidationData {
@@ -2179,7 +2174,6 @@ mod tests {
             }],
             fee_rate: 1.0,
             last_fees: None,
-            announcements: Vec::new(),
         }, true; "unique-requests")]
     #[test_case(
         BitcoinPreSignRequest {
@@ -2209,7 +2203,6 @@ mod tests {
             }],
             fee_rate: 0.0,
             last_fees: None,
-            announcements: Vec::new(),
         }, false; "unique-requests-zero-fee-rate")]
     #[test_case(
         BitcoinPreSignRequest {
@@ -2239,7 +2232,6 @@ mod tests {
             }],
             fee_rate: -1.0,
             last_fees: None,
-            announcements: Vec::new(),
         }, false; "unique-requests-negative-fee-rate")]
     #[test_case(
         BitcoinPreSignRequest {
@@ -2269,7 +2261,6 @@ mod tests {
             }],
             fee_rate: 1.0,
             last_fees: None,
-            announcements: Vec::new(),
         }, false; "duplicate-deposits-in-same-tx")]
     #[test_case(
         BitcoinPreSignRequest {
@@ -2299,7 +2290,6 @@ mod tests {
             }],
             fee_rate: 1.0,
             last_fees: None,
-            announcements: Vec::new(),
         }, false; "duplicate-withdrawals-in-same-tx")]
     #[test_case(
         BitcoinPreSignRequest {
@@ -2331,7 +2321,6 @@ mod tests {
             ],
             fee_rate: 1.0,
             last_fees: None,
-            announcements: Vec::new(),
         }, false; "duplicate-withdrawal-request-ids-in-same-tx")]
     #[test_case(
         BitcoinPreSignRequest {
@@ -2370,14 +2359,12 @@ mod tests {
             ],
             fee_rate: 1.0,
             last_fees: None,
-            announcements: Vec::new(),
         }, false; "duplicate-requests-in-different-txs")]
     #[test_case(
         BitcoinPreSignRequest {
             request_package: Vec::new(),
             fee_rate: 1.0,
             last_fees: None,
-            announcements: Vec::new(),
         }, false; "empty-package_requests")]
     #[test_case(
         BitcoinPreSignRequest {
@@ -2393,7 +2380,6 @@ mod tests {
             ],
             fee_rate: 1.0,
             last_fees: None,
-            announcements: Vec::new(),
         }, false; "basically-empty-package_requests")]
     #[test_case(
         BitcoinPreSignRequest {
@@ -2429,7 +2415,6 @@ mod tests {
             ],
             fee_rate: 1.0,
             last_fees: None,
-            announcements: Vec::new(),
         }, false; "contains-empty-tx-requests")]
     #[test_case(
         BitcoinPreSignRequest {
@@ -2439,7 +2424,6 @@ mod tests {
             }],
             fee_rate: MAX_BITCOIN_FEE_RATE,
             last_fees: None,
-            announcements: Vec::new(),
         }, true; "max-fee-rate-request")]
     #[test_case(
         BitcoinPreSignRequest {
@@ -2449,7 +2433,6 @@ mod tests {
             }],
             fee_rate: MAX_BITCOIN_FEE_RATE * (1.0 + f64::EPSILON * 2.0),
             last_fees: None,
-            announcements: Vec::new(),
         }, false; "max-fee-rate-request-plus-epsilon")]
     #[test_case(
         BitcoinPreSignRequest {
@@ -2459,7 +2442,6 @@ mod tests {
             }],
             fee_rate: MIN_BITCOIN_FEE_RATE,
             last_fees: None,
-            announcements: Vec::new(),
         }, true; "min-fee-rate-request")]
     #[test_case(
         BitcoinPreSignRequest {
@@ -2469,7 +2451,6 @@ mod tests {
             }],
             fee_rate: MIN_BITCOIN_FEE_RATE - f64::EPSILON,
             last_fees: None,
-            announcements: Vec::new(),
         }, false; "min-fee-rate-request-minus-epsilon")]
     #[test_case(
         BitcoinPreSignRequest {
@@ -2479,7 +2460,6 @@ mod tests {
             }],
             fee_rate: f64::NAN,
             last_fees: None,
-            announcements: Vec::new(),
         }, false; "unique-requests-nan-fee-rate")]
     #[test_case(
         BitcoinPreSignRequest {
@@ -2489,7 +2469,6 @@ mod tests {
             }],
             fee_rate: f64::NEG_INFINITY,
             last_fees: None,
-            announcements: Vec::new(),
         }, false; "unique-requests-negative-infinity-fee-rate")]
     #[test_case(
         BitcoinPreSignRequest {
@@ -2499,7 +2478,6 @@ mod tests {
             }],
             fee_rate: f64::INFINITY,
             last_fees: None,
-            announcements: Vec::new(),
         }, false; "unique-requests-positive-infinity-fee-rate")]
     fn test_pre_validation(requests: BitcoinPreSignRequest, result: bool) {
         assert_eq!(requests.pre_validation().is_ok(), result);
@@ -2523,7 +2501,6 @@ mod tests {
                 .collect(),
             fee_rate: 1.0,
             last_fees: None,
-            announcements: Vec::new(),
         }
     }
 
@@ -2545,7 +2522,6 @@ mod tests {
     fn presign_request_enforces_package_transaction_limit() {
         let max = MAX_MEMPOOL_PACKAGE_TX_COUNT as usize;
         let request = BitcoinPreSignRequest {
-            announcements: Vec::new(),
             request_package: (0..max)
                 .map(|vout| TxRequestIds {
                     deposits: vec![OutPoint {

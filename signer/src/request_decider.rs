@@ -214,6 +214,15 @@ where
             .await?;
 
         for withdraw_request in withdraw_requests {
+            // The blocklist of sbtc-settlement-withdrawal screened this
+            // request, so we do not vote on it.
+            if self
+                .context
+                .state()
+                .is_screened_withdrawal(withdraw_request.request_id)
+            {
+                continue;
+            }
             let request_id = withdraw_request.request_id;
             let _ = self
                 .handle_pending_withdrawal_request(withdraw_request, &bitcoin_chain_tip)
@@ -248,8 +257,6 @@ where
             | Payload::BitcoinPreSignAck(_)
             | Payload::BitcoinSignatureRequest(_)
             | Payload::BitcoinSignatureResponse(_)
-            | Payload::CustodyKeyAnnouncement(_)
-            | Payload::CustodySignatureResponse(_)
             | Payload::WstsMessage(_)
             | Payload::StacksTransactionSignature(_) => (),
         };

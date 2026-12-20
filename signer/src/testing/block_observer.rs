@@ -39,12 +39,14 @@ use crate::stacks::api::AccountInfo;
 use crate::stacks::api::FeePriority;
 use crate::stacks::api::GetNodeInfoResponse;
 use crate::stacks::api::GetTenureInfoResponse;
+use crate::stacks::api::PoxResponse;
 use crate::stacks::api::SignerSetInfo;
 use crate::stacks::api::StacksBlockHeader;
 use crate::stacks::api::StacksEpochStatus;
 use crate::stacks::api::StacksInteract;
 use crate::stacks::api::SubmitTxResponse;
 use crate::stacks::api::TenureBlockHeaders;
+use crate::stacks::settlement::FirstScreenedRequest;
 use crate::stacks::wallet::SignerWallet;
 use crate::storage::model;
 use crate::storage::model::BitcoinBlockHeight;
@@ -500,6 +502,10 @@ impl StacksInteract for TestHarness {
         Ok(500_000)
     }
 
+    async fn get_pox_info(&self) -> Result<PoxResponse, Error> {
+        unimplemented!()
+    }
+
     async fn get_epoch_status(&self) -> Result<StacksEpochStatus, Error> {
         // Current burnchain (Bitcoin) height from the last Bitcoin block we have.
         let current = self
@@ -565,6 +571,17 @@ impl StacksInteract for TestHarness {
         _: &StacksAddress,
     ) -> Result<Option<BitcoinBlockHeight>, Error> {
         Ok(None)
+    }
+
+    async fn get_first_screened_request(
+        &self,
+        _: &StacksAddress,
+    ) -> Result<Option<FirstScreenedRequest>, Error> {
+        Ok(None)
+    }
+
+    async fn get_key_set_count(&self, _: &StacksAddress) -> Result<u64, Error> {
+        Ok(0)
     }
 
     async fn get_active_protocol(

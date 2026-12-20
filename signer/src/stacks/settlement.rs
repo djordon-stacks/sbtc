@@ -1,14 +1,15 @@
-//! Stacks transactions for hidden-key custody.
+//! Stacks transactions for the settlement contracts.
 //!
-//! The signers deploy the settlement contracts and hand the deposit and
-//! withdrawal roles over to them through their multisig wallet, the same
-//! way they deploy the original contracts and rotate keys. The bootstrap
-//! contract keeps the governance role, so the signers still rotate keys
-//! and move roles with its wrappers. The signers call `settle` for each
+//! The signers deploy the settlement contracts and hand the deposit,
+//! withdrawal, and governance roles over to them through their multisig
+//! wallet. Governance moves last, after the role contracts are ready. The
+//! signers call `settle` for each
 //! confirmed sweep, and `reject` for expired withdrawal requests, from the
 //! same wallet, though anyone can call both.
 //!
 //! See `contracts/SETTLEMENT.md` for the contracts' interface.
+
+use std::collections::HashSet;
 
 use bitcoin::OutPoint;
 use bitcoin::hashes::Hash as _;
@@ -30,9 +31,13 @@ use clarity::vm::types::StandardPrincipalData;
 use clarity::vm::types::TupleData;
 use sbtc::settlement::MAX_MERKLE_BRANCH_LENGTH;
 use sbtc::settlement::ProtocolRole;
+use sbtc::settlement::SettledDeposit;
+use sbtc::settlement::SettlementData;
 use sbtc::settlement::SettlementProof;
+use sbtc::settlement::parse_op_return;
 
 use crate::bitcoin::BitcoinInteract as _;
+use crate::bitcoin::utxo::TxDeconstructor as _;
 use crate::context::Context;
 use crate::error::Error;
 use crate::stacks::api::StacksInteract as _;
@@ -55,7 +60,8 @@ pub const SETTLEMENT_CONTRACTS: [SmartContract; 4] = [
 ];
 
 /// The original sBTC contracts that the settlement contracts call.
-const SBTC_CONTRACT_REFERENCES: [&str; 2] = ["sbtc-registry", "sbtc-token"];
+const SBTC_CONTRACT_REFERENCES: [&str; 3] =
+    ["sbtc-registry", "sbtc-token", "sbtc-bootstrap-signers"];
 
 /// Return the source of a settlement contract for deploying from
 /// `deployer`.
@@ -136,8 +142,8 @@ impl SettlementContractDeploy {
         C: Context + Send + Sync,
     {
         let config = &ctx.config().signer;
-        if !config.is_hidden_key_custody_active(req_ctx.chain_tip.block_height) {
-            return Err(Error::HiddenKeyCustodyInactive);
+        if !config.is_signer_key_rotation_active(req_ctx.chain_tip.block_height) {
+            return Err(Error::SignerKeyRotationInactive);
         }
         if !SETTLEMENT_CONTRACTS.contains(&self.contract)
             || self.sbtc_deployer != config.deployer
@@ -236,7 +242,7 @@ impl SettlementUtxo {
 /// we only make the first.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct SetSignersUtxo {
-    /// The signers' UTXO the first hidden-key sweep spends.
+    /// The signers' UTXO the first v3 sweep spends.
     pub utxo: SettlementUtxo,
     /// The address that deployed `sbtc-settlement`.
     pub deployer: StacksAddress,
@@ -264,10 +270,10 @@ impl AsContractCall for SetSignersUtxo {
     }
 
     /// Set the signers' UTXO only when every signer would build the first
-    /// hidden-key sweep on it, and nothing swept earlier still needs the
+    /// v3 sweep on it, and nothing swept earlier still needs the
     /// old contracts:
     ///
-    /// 1. Hidden-key custody is active and `sbtc-settlement` has no
+    /// 1. Signer UTXO rotation is active and `sbtc-settlement` has no
     ///    signers' UTXO.
     /// 2. The UTXO is our signers' UTXO at the chain tip, confirmed at
     ///    `height`, and no transaction in the mempool spends it. Signers
@@ -279,8 +285,8 @@ impl AsContractCall for SetSignersUtxo {
         C: Context + Send + Sync,
     {
         let config = &ctx.config().signer;
-        if !config.is_hidden_key_custody_active(req_ctx.chain_tip.block_height) {
-            return Err(Error::HiddenKeyCustodyInactive);
+        if !config.is_signer_key_rotation_active(req_ctx.chain_tip.block_height) {
+            return Err(Error::SignerKeyRotationInactive);
         }
         if self.deployer != config.settlement_deployer() {
             return Err(Error::UnexpectedSettlementDeployer(self.deployer.clone()));
@@ -363,31 +369,58 @@ pub enum HandoffStep {
     MoveRole(ProtocolRole),
 }
 
-/// The roles that move to the settlement contracts, in the order they
-/// move. `sbtc-settlement` settles only once both have moved.
-pub const HANDOFF_ROLES: [ProtocolRole; 2] = [ProtocolRole::Deposit, ProtocolRole::Withdrawal];
+/// The roles that move to the settlement contracts, in order. Governance
+/// moves last so the bootstrap wrapper can perform the hand-off.
+pub const HANDOFF_ROLES: [ProtocolRole; 3] = [
+    ProtocolRole::Deposit,
+    ProtocolRole::Withdrawal,
+    ProtocolRole::Governance,
+];
 
-/// Return the settlement contract that takes over `role`, or `None` for
-/// the governance role, which stays with `sbtc-bootstrap-signers`.
-pub fn role_contract(
-    role: ProtocolRole,
-    settlement_deployer: &StacksAddress,
-) -> Option<PrincipalData> {
+/// Return the settlement contract that takes over `role`.
+pub fn role_contract(role: ProtocolRole, settlement_deployer: &StacksAddress) -> PrincipalData {
     let name = match role {
-        ProtocolRole::Governance => return None,
+        ProtocolRole::Governance => SmartContract::SbtcSettlement,
         ProtocolRole::Deposit => SmartContract::SbtcSettlementDeposit,
         ProtocolRole::Withdrawal => SmartContract::SbtcSettlementWithdrawal,
     };
     let issuer = StandardPrincipalData::from(settlement_deployer.clone());
     let name = ContractName::from(name.contract_name());
-    Some(PrincipalData::Contract(QualifiedContractIdentifier {
-        issuer,
-        name,
-    }))
+    PrincipalData::Contract(QualifiedContractIdentifier { issuer, name })
+}
+
+/// Return whether the settlement contract for `role` holds it.
+pub async fn settlement_holds_role<C>(ctx: &C, role: ProtocolRole) -> Result<bool, Error>
+where
+    C: Context,
+{
+    let config = &ctx.config().signer;
+    let active = ctx
+        .get_stacks_client()
+        .get_active_protocol(&config.deployer, role)
+        .await?;
+    Ok(active == Some(role_contract(role, &config.settlement_deployer())))
+}
+
+/// Return whether key rotations go through `sbtc-settlement` at
+/// `chain_tip`: the activation height has passed, `sbtc-settlement` has a
+/// signers' UTXO and it holds the governance role.
+pub async fn settlement_rotates_keys<C>(
+    ctx: &C,
+    chain_tip: BitcoinBlockHeight,
+) -> Result<bool, Error>
+where
+    C: Context,
+{
+    let config = &ctx.config().signer;
+    if !ctx.state().settlement_active() || !config.is_signer_key_rotation_active(chain_tip) {
+        return Ok(false);
+    }
+    settlement_holds_role(ctx, ProtocolRole::Governance).await
 }
 
 /// Return the next hand-off step given the chain state, or `None` once
-/// the settlement contracts hold the deposit and withdrawal roles.
+/// the settlement contracts hold all three roles.
 pub async fn next_handoff_step<C>(ctx: &C) -> Result<Option<HandoffStep>, Error>
 where
     C: Context + Send + Sync,
@@ -403,8 +436,7 @@ where
         return Ok(Some(HandoffStep::SetSignersUtxo));
     }
     for role in HANDOFF_ROLES {
-        let active = stacks.get_active_protocol(&config.deployer, role).await?;
-        if active != role_contract(role, &settlement_deployer) {
+        if !settlement_holds_role(ctx, role).await? {
             return Ok(Some(HandoffStep::MoveRole(role)));
         }
     }
@@ -448,21 +480,19 @@ impl AsContractCall for UpdateProtocolContract {
     }
 
     /// Move a role only when it is the next hand-off step: after
-    /// `set-signers-utxo`, deposit then withdrawal, each to its settlement
-    /// contract.
+    /// `set-signers-utxo`, deposit, withdrawal, then governance.
     async fn validate<C>(&self, ctx: &C, req_ctx: &ReqContext) -> Result<(), Error>
     where
         C: Context + Send + Sync,
     {
         let config = &ctx.config().signer;
-        if !config.is_hidden_key_custody_active(req_ctx.chain_tip.block_height) {
-            return Err(Error::HiddenKeyCustodyInactive);
+        if !config.is_signer_key_rotation_active(req_ctx.chain_tip.block_height) {
+            return Err(Error::SignerKeyRotationInactive);
         }
         if self.deployer != config.deployer {
             return Err(Error::UnexpectedSbtcDeployer(self.deployer.clone()));
         }
-        if Some(&self.contract) != role_contract(self.role, &config.settlement_deployer()).as_ref()
-        {
+        if self.contract != role_contract(self.role, &config.settlement_deployer()) {
             return Err(Error::UnexpectedRoleContract {
                 role: self.role,
                 contract: self.contract.clone(),
@@ -587,14 +617,15 @@ impl AsContractCall for SettleCall {
     }
     /// Settle only the sweep that we would settle: the one that spends
     /// the signers' UTXO stored in `sbtc-settlement`, confirmed on the
-    /// canonical chain, with the settlement data we validated for it.
+    /// canonical chain, with settlement data reconstructed from its
+    /// transaction and checked against its OP_RETURN commitment.
     async fn validate<C>(&self, ctx: &C, req_ctx: &ReqContext) -> Result<(), Error>
     where
         C: Context + Send + Sync,
     {
         let config = &ctx.config().signer;
-        if !config.is_hidden_key_custody_active(req_ctx.chain_tip.block_height) {
-            return Err(Error::HiddenKeyCustodyInactive);
+        if !config.is_signer_key_rotation_active(req_ctx.chain_tip.block_height) {
+            return Err(Error::SignerKeyRotationInactive);
         }
         let state = ctx
             .state()
@@ -650,8 +681,8 @@ impl AsContractCall for RejectExpiredWithdrawal {
         C: Context + Send + Sync,
     {
         let config = &ctx.config().signer;
-        if !config.is_hidden_key_custody_active(req_ctx.chain_tip.block_height) {
-            return Err(Error::HiddenKeyCustodyInactive);
+        if !config.is_signer_key_rotation_active(req_ctx.chain_tip.block_height) {
+            return Err(Error::SignerKeyRotationInactive);
         }
         if self.deployer != config.settlement_deployer() {
             return Err(Error::UnexpectedSettlementDeployer(self.deployer.clone()));
@@ -679,13 +710,12 @@ impl AsContractCall for RejectExpiredWithdrawal {
     }
 }
 
-/// Build the `settle` call for the sweep that spends the signers' UTXO
-/// stored in `sbtc-settlement`, if that sweep is confirmed on the
-/// canonical chain.
+/// Build the `settle` call for the canonical sweep spending the UTXO
+/// stored in `sbtc-settlement`.
 ///
-/// We know a sweep's settlement data only if we validated it, and keep it
-/// keyed by the outpoint the sweep spends. Bitcoin Core gives the proof of
-/// inclusion through `gettxoutproof`.
+/// The sweep's OP_RETURN contains a commitment, not the full settlement
+/// data. Reconstruct the data from Bitcoin Core's transaction and the
+/// existing deposit requests, then check its hash against that commitment.
 pub async fn next_settle_call<C>(
     ctx: &C,
     chain_tip: &BitcoinBlockRef,
@@ -697,44 +727,74 @@ where
     let db = ctx.get_storage();
     let bitcoin = ctx.get_bitcoin_client();
     let deployer = ctx.config().signer.settlement_deployer();
-    for settlement in db.get_sweep_settlements_spending(&stored.outpoint).await? {
-        for block_hash in db
-            .get_bitcoin_blocks_with_transaction(&settlement.txid)
-            .await?
-        {
-            let Some(block) = db.get_bitcoin_block(&block_hash).await? else {
-                continue;
-            };
-            let block_ref = BitcoinBlockRef::from(&block);
-            if !db
-                .in_canonical_bitcoin_blockchain(chain_tip, &block_ref)
-                .await?
-            {
-                continue;
-            }
-            let txid = bitcoin::Txid::from(settlement.txid);
-            let Some(merkle_block) = bitcoin.get_tx_out_proof(&txid, &block_hash).await? else {
-                continue;
-            };
-            let proof = SettlementProof::from_merkle_block(&merkle_block, &txid)?;
-            let Some(tx_info) = bitcoin.get_tx_info(&txid, &block_hash).await? else {
-                continue;
-            };
-            let mut tx = tx_info.tx;
-            for input in tx.input.iter_mut() {
-                input.witness.clear();
-            }
-            let call = SettleCall::new(
-                proof,
-                block.block_height,
-                bitcoin::consensus::serialize(&tx),
-                settlement.settlement,
-                deployer,
-            )?;
-            return Ok(Some(call));
-        }
+    let Some(sweep) = db
+        .get_canonical_sweep_spending(&chain_tip.block_hash, stored.height, &stored.outpoint)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let Some(block) = db.get_bitcoin_block(&sweep.block_hash).await? else {
+        return Ok(None);
+    };
+    let txid = bitcoin::Txid::from(sweep.txid);
+    let Some(tx_info) = bitcoin.get_tx_info(&txid, &sweep.block_hash).await? else {
+        return Ok(None);
+    };
+    if tx_info.tx.compute_txid() != txid
+        || tx_info.tx.input.first().map(|input| input.previous_output) != Some(stored.outpoint)
+    {
+        return Err(Error::SbtcTxMalformed);
     }
-    Ok(None)
+
+    let signer_script = tx_info
+        .prevout(0)
+        .ok_or(Error::SbtcTxMalformed)?
+        .script_pubkey
+        .clone();
+    let (_, withdrawal_outputs) = tx_info.to_outputs(&HashSet::from([signer_script]))?;
+    let op_return = tx_info.tx.output.get(1).ok_or(Error::SbtcTxMalformed)?;
+    let (_, commitment) =
+        parse_op_return(&op_return.script_pubkey).ok_or(Error::SbtcTxMalformed)?;
+
+    let mut deposits = Vec::new();
+    for input in tx_info.tx.input.iter().skip(1) {
+        let outpoint = input.previous_output;
+        let request = db
+            .get_deposit_request(&outpoint.txid.into(), outpoint.vout)
+            .await?
+            .ok_or(Error::MissingDepositRequest(outpoint))?;
+        deposits.push(SettledDeposit {
+            outpoint,
+            amount: request.amount,
+            recipient: request.recipient.into(),
+        });
+    }
+    let settlement = SettlementData {
+        deposits,
+        withdrawals: withdrawal_outputs
+            .into_iter()
+            .map(|output| output.request_id)
+            .collect(),
+    };
+    if settlement.commitment()? != commitment {
+        return Err(Error::SettlementCommitmentMismatch(txid));
+    }
+
+    let Some(merkle_block) = bitcoin.get_tx_out_proof(&txid, &sweep.block_hash).await? else {
+        return Ok(None);
+    };
+    let proof = SettlementProof::from_merkle_block(&merkle_block, &txid)?;
+    let mut tx = tx_info.tx;
+    for input in tx.input.iter_mut() {
+        input.witness.clear();
+    }
+    Ok(Some(SettleCall::new(
+        proof,
+        block.block_height,
+        bitcoin::consensus::serialize(&tx),
+        settlement.serialize()?,
+        deployer,
+    )?))
 }
 
 /// The state of `sbtc-settlement` that the signers act on.
@@ -747,13 +807,24 @@ pub struct SettlementState {
     pub expiry_height: BitcoinBlockHeight,
 }
 
+/// The first withdrawal request made through `sbtc-settlement-withdrawal`
+/// after the signers first set its blocklist. The blocklist screened it
+/// and every later request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirstScreenedRequest {
+    /// The ID of the request.
+    pub request_id: u64,
+    /// The Bitcoin height the request was made at.
+    pub bitcoin_height: BitcoinBlockHeight,
+}
+
 /// Read the state of `sbtc-settlement` into the signer state. It is `None`
 /// until `set-signers-utxo`.
 pub async fn refresh_settlement_state<C>(ctx: &C) -> Result<(), Error>
 where
     C: Context + Send + Sync,
 {
-    if ctx.config().signer.hidden_key_custody.is_none() {
+    if ctx.config().signer.signer_key_rotation.is_none() {
         return Ok(());
     }
     let deployer = ctx.config().signer.settlement_deployer();
@@ -769,6 +840,19 @@ where
         }
     };
     ctx.state().set_settlement_state(state);
+
+    // The first screened request only changes if the Stacks blocks that
+    // made it, or the blocklist update before it, are reorged. So we
+    // keep it once its Bitcoin height is final.
+    if ctx.state().first_screened_request_id().is_none() {
+        let first = stacks.get_first_screened_request(&deployer).await?;
+        let finality_height = ctx.state().withdrawal_finality_height();
+        if let (Some(first), Some(finality_height)) = (first, finality_height)
+            && first.bitcoin_height < finality_height
+        {
+            ctx.state().set_first_screened_request_id(first.request_id);
+        }
+    }
     Ok(())
 }
 
@@ -803,6 +887,13 @@ mod tests {
     use super::*;
 
     use clarity::vm::types::PrincipalData;
+
+    use crate::config::SignerKeyRotationConfig;
+    use crate::testing::context::BuildContext as _;
+    use crate::testing::context::ConfigureMockedClients as _;
+    use crate::testing::context::ConfigureSettings as _;
+    use crate::testing::context::ConfigureStorage as _;
+    use crate::testing::context::TestContext;
 
     fn address(literal: &str) -> StacksAddress {
         StacksAddress::from(PrincipalData::parse_standard_principal(literal).unwrap())
@@ -900,5 +991,54 @@ mod tests {
             SettlementUtxo::from_clarity_value(ClarityValue::none()).unwrap(),
             None
         );
+    }
+
+    /// The first screened request is kept only once its Bitcoin height is
+    /// below the withdrawal finality height, and then it stays.
+    #[tokio::test]
+    async fn first_screened_request_is_kept_once_final() {
+        let ctx = TestContext::builder()
+            .with_in_memory_storage()
+            .with_mocked_clients()
+            .modify_settings(|settings| {
+                settings.signer.signer_key_rotation = Some(SignerKeyRotationConfig {
+                    signer_key_seed: [1_u8; 32].into(),
+                    activation_height: 100_u64.into(),
+                    settlement_deployer: None,
+                });
+            })
+            .build();
+        let first = FirstScreenedRequest {
+            request_id: 7,
+            bitcoin_height: 105_u64.into(),
+        };
+        ctx.with_stacks_client(|client| {
+            client
+                .expect_get_settlement_signers_utxo()
+                .returning(|_| Box::pin(async { Ok(None) }));
+            client
+                .expect_get_first_screened_request()
+                .times(3)
+                .returning(move |_| Box::pin(async move { Ok(Some(first)) }));
+        })
+        .await;
+
+        let state = ctx.state();
+        refresh_settlement_state(&ctx).await.unwrap();
+        assert_eq!(state.first_screened_request_id(), None);
+
+        state.set_withdrawal_finality_height(Some(105_u64.into()));
+        refresh_settlement_state(&ctx).await.unwrap();
+        assert_eq!(state.first_screened_request_id(), None);
+
+        state.set_withdrawal_finality_height(Some(106_u64.into()));
+        refresh_settlement_state(&ctx).await.unwrap();
+        assert_eq!(state.first_screened_request_id(), Some(7));
+        assert!(!state.is_screened_withdrawal(6));
+        assert!(state.is_screened_withdrawal(7));
+
+        // Once kept, the contract is not read again.
+        refresh_settlement_state(&ctx).await.unwrap();
+        assert_eq!(state.first_screened_request_id(), Some(7));
     }
 }

@@ -2,6 +2,7 @@ use std::{net::IpAddr, str::FromStr as _};
 
 use clarity::{types::chainstate::StacksAddress, vm::types::PrincipalData};
 use libp2p::Multiaddr;
+use sbtc::signer_utxo_keys::SignerKeySeed;
 use serde::{Deserialize as _, Deserializer};
 use url::Url;
 
@@ -197,8 +198,8 @@ where
         .map_err(serde::de::Error::custom)
 }
 
-/// Parse a hex-encoded 32-byte custody seed.
-pub fn custody_seed_deserializer<'de, D>(des: D) -> Result<sbtc::custody::CustodySeed, D::Error>
+/// Parse a hex-encoded 32-byte signer key seed.
+pub fn signer_key_seed_deserializer<'de, D>(des: D) -> Result<SignerKeySeed, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -206,7 +207,7 @@ where
     let bytes = hex::decode(&literal).map_err(serde::de::Error::custom)?;
     let seed: [u8; 32] = bytes
         .try_into()
-        .map_err(|_| serde::de::Error::custom("the custody seed must be 32 bytes"))?;
+        .map_err(|_| serde::de::Error::custom("the signer key seed must be 32 bytes"))?;
     Ok(seed.into())
 }
 

@@ -24,7 +24,6 @@ use crate::context::SignerEvent;
 use crate::context::SignerSignal;
 use crate::context::TxCoordinatorEvent;
 use crate::context::TxSignerEvent;
-use crate::custody;
 use crate::dkg;
 use crate::ecdsa::SignEcdsa as _;
 use crate::error::Error;
@@ -40,6 +39,8 @@ use crate::message::StacksTransactionSignRequest;
 use crate::message::WstsMessageId;
 use crate::metrics::Metrics;
 use crate::network;
+use crate::signer_utxo_keys;
+use crate::signer_utxo_keys::registry_private_key;
 use crate::stacks::api::SignerSetInfo;
 use crate::stacks::contracts::AsContractCall as _;
 use crate::stacks::contracts::ContractCall;
@@ -57,6 +58,7 @@ use crate::storage::model::DkgSharesStatus;
 use crate::storage::model::RegistryKey;
 use crate::storage::model::SigHash;
 use crate::storage::model::StacksTxId;
+use crate::transaction_coordinator::given_key_is_coordinator;
 use crate::transaction_coordinator::should_run_dkg;
 use crate::wsts_state_machine::FrostCoordinator;
 use crate::wsts_state_machine::SignerStateMachine;
@@ -232,6 +234,8 @@ pub enum StacksSignRequestId {
     CompleteWithdrawal(u64),
     /// A rotate keys transaction for an aggregate key
     RotateKeys(RegistryKey),
+    /// A settlement rotate keys transaction for a new signer set
+    SettlementRotateKeys(BTreeSet<PublicKey>),
     /// A new contract deployment
     SmartContract(SmartContract),
     /// An STX transfer from a previous signer principal
@@ -256,6 +260,9 @@ impl StacksSignRequestId {
             }
             StacksTx::ContractCall(ContractCall::RotateKeysV1(contract)) => {
                 StacksSignRequestId::RotateKeys(contract.aggregate_key)
+            }
+            StacksTx::ContractCall(ContractCall::SettlementRotateKeys(contract)) => {
+                StacksSignRequestId::SettlementRotateKeys(contract.new_keys.clone())
             }
             StacksTx::SmartContract(contract) => StacksSignRequestId::SmartContract(*contract),
             StacksTx::StxTransfer(transfer) => {
@@ -290,6 +297,9 @@ impl std::fmt::Display for StacksSignRequestId {
                 write!(f, "CompleteWithdrawal({request_id})")
             }
             StacksSignRequestId::RotateKeys(public_key) => write!(f, "RotateKeys({public_key})"),
+            StacksSignRequestId::SettlementRotateKeys(keys) => {
+                write!(f, "SettlementRotateKeys({} keys)", keys.len())
+            }
             StacksSignRequestId::SmartContract(smart_contract) => {
                 write!(f, "SmartContract({smart_contract})")
             }
@@ -311,7 +321,6 @@ fn run_loop_message_filter(signal: &SignerSignal) -> bool {
                 | message::Payload::StacksTransactionSignature(_)
                 | message::Payload::BitcoinPreSignAck(_)
                 | message::Payload::BitcoinSignatureResponse(_)
-                | message::Payload::CustodySignatureResponse(_)
                 | message::Payload::RotationReadiness(_)
         ),
         SignerSignal::Command(SignerCommand::Shutdown)
@@ -377,11 +386,7 @@ where
                 SignerSignal::Command(SignerCommand::Shutdown) => break,
                 SignerSignal::Command(SignerCommand::P2PPublish(_)) => {}
                 SignerSignal::Event(event) => match event {
-                    SignerEvent::BitcoinBlockObserved(chain_tip) => {
-                        if let Err(error) = self.announce_custody_keys(&chain_tip).await {
-                            tracing::warn!(%error, "could not announce our custody keys");
-                        }
-                    }
+                    SignerEvent::BitcoinBlockObserved(_) => {}
                     SignerEvent::TxCoordinator(TxCoordinatorEvent::MessageGenerated(msg))
                     | SignerEvent::P2P(P2PEvent::MessageReceived(msg)) => {
                         match self.handle_signer_message(&msg).await {
@@ -467,18 +472,9 @@ where
                 self.handle_bitcoin_signature_request(request, &chain_tip)
                     .await?;
             }
-            (Payload::CustodyKeyAnnouncement(announcement), _, ChainTipStatus::Canonical) => {
-                let (signer_set, _) = custody::custody_signer_set(&self.context);
-                custody::check_announcement(&announcement.0, &msg.signer_public_key, &signer_set)?;
-                self.context
-                    .state()
-                    .record_custody_announcement(announcement.0.clone(), &signer_set);
-            }
             // Message types ignored by the transaction signer
             (Payload::StacksTransactionSignature(_), _, _)
             | (Payload::BitcoinSignatureResponse(_), _, _)
-            | (Payload::CustodySignatureResponse(_), _, _)
-            | (Payload::CustodyKeyAnnouncement(_), _, _)
             | (Payload::SignerDepositDecision(_), _, _)
             | (Payload::SignerWithdrawalDecision(_), _, _) => (),
 
@@ -507,7 +503,7 @@ where
         };
 
         if signing_info.will_sign && matches!(signing_info.key_set_id, model::KeySetId::V3(_)) {
-            let response = custody::sign_custody_sighash(
+            let response = signer_utxo_keys::sign_signer_utxo_sighash(
                 &self.context,
                 &signing_info.key_set_id,
                 request.sighash,
@@ -531,45 +527,10 @@ where
         let response = BitcoinSignatureResponse {
             sighash: request.sighash,
             signature: secp256k1::SECP256K1.sign_schnorr(&message, &keypair),
+            public_key: None,
         };
 
         self.send_message(response, &chain_tip.block_hash).await
-    }
-
-    /// Announce our custody keys for the current signers' UTXO, once the
-    /// settlement contracts hold the protocol.
-    ///
-    /// We announce with every block, since peers keep only our latest
-    /// announcement and may have missed it. The keys stay the same until
-    /// the signers' UTXO changes.
-    #[tracing::instrument(skip_all)]
-    async fn announce_custody_keys(
-        &mut self,
-        chain_tip: &model::BitcoinBlockRef,
-    ) -> Result<(), Error> {
-        if !self.context.state().settlement_active() {
-            return Ok(());
-        }
-        let Some(utxo) = self
-            .context
-            .get_storage()
-            .get_signer_utxo(&chain_tip.block_hash)
-            .await?
-        else {
-            return Ok(());
-        };
-        let (signer_set, _) = custody::custody_signer_set(&self.context);
-        let announcement = custody::own_announcement(
-            &self.context,
-            &self.signer_private_key,
-            utxo.outpoint,
-            *chain_tip.block_height,
-        )?;
-        self.context
-            .state()
-            .record_custody_announcement(announcement.clone(), &signer_set);
-        let msg = message::CustodyKeyAnnouncement(announcement);
-        self.send_message(msg, &chain_tip.block_hash).await
     }
 
     /// Find out the status of the given chain tip
@@ -586,11 +547,8 @@ where
             .ok_or(Error::NoChainTip)?;
 
         let signer_set = self.context.coordinator_signer_set();
-        let sender_is_coordinator = crate::transaction_coordinator::given_key_is_coordinator(
-            msg_sender,
-            &chain_tip.block_hash,
-            &signer_set,
-        );
+        let sender_is_coordinator =
+            given_key_is_coordinator(msg_sender, &chain_tip.block_hash, &signer_set);
 
         let chain_tip_status = if msg_bitcoin_chain_tip == &chain_tip.block_hash {
             ChainTipStatus::Canonical
@@ -686,22 +644,11 @@ where
         db.write_bitcoin_withdrawals_outputs(&withdrawals_outputs)
             .await?;
 
-        // A hidden-key sweep creates a signers' UTXO that we can only
-        // recognize and later sign for with its key set, and only it
-        // commits to its settlement data, which `settle` needs.
+        // Store the key set so we can recognize and sign for each v3 UTXO.
         for valid_tx in valid_txs {
-            let Some(settlement) = &valid_tx.settlement else {
-                continue;
-            };
             if let SignerUtxoKeySet::V3(key_set) = &valid_tx.reports.signer_state.output_key_set {
-                db.write_custody_key_set(key_set).await?;
+                db.write_signer_utxo_key_set(key_set).await?;
             }
-            let sweep_settlement = model::SweepSettlement {
-                txid: valid_tx.tx.compute_txid().into(),
-                prevout: valid_tx.reports.signer_state.utxo.outpoint,
-                settlement: settlement.serialize()?,
-            };
-            db.write_sweep_settlement(&sweep_settlement).await?;
         }
 
         self.send_message(BitcoinPreSignAck, &chain_tip.block_hash)
@@ -739,7 +686,15 @@ where
             return Err(Error::SignerCoordinatorTxidMismatch(txid, request.txid));
         }
 
-        let signature = crate::signature::sign_stacks_tx(multi_sig.tx(), &self.signer_private_key);
+        let is_member = |key: &PublicKey| wallet.public_keys().contains(key);
+        let signing_key = registry_private_key(
+            &self.context,
+            self.signer_private_key,
+            chain_tip.block_height,
+            is_member,
+        )
+        .await?;
+        let signature = crate::signature::sign_stacks_tx(multi_sig.tx(), &signing_key);
 
         let msg = message::StacksTransactionSignature { txid, signature };
 
@@ -787,7 +742,6 @@ where
         }
 
         let db = self.context.get_storage();
-        let public_key = self.signer_public_key();
         let state = self.context.state();
 
         // There is one check that applies to all Stacks transactions, and
@@ -822,9 +776,20 @@ where
             },
         };
 
-        if !signer_set_info.signer_set.contains(&public_key) {
-            return Err(Error::ValidationSignerSet(signer_set_info.aggregate_key));
-        }
+        let is_member = |key: &PublicKey| signer_set_info.signer_set.contains(key);
+        registry_private_key(
+            &self.context,
+            self.signer_private_key,
+            chain_tip.block_height,
+            is_member,
+        )
+        .await
+        .map_err(|error| match error {
+            Error::SignerUtxoKeyMismatch => {
+                Error::ValidationSignerSet(signer_set_info.aggregate_key)
+            }
+            other => other,
+        })?;
 
         let stacks_chain_tip = state.stacks_chain_tip().ok_or(Error::NoStacksChainTip)?;
 
@@ -850,6 +815,9 @@ where
                 contract.validate(ctx, &req_ctx).await?
             }
             StacksTx::ContractCall(ContractCall::RotateKeysV1(contract)) => {
+                contract.validate(ctx, &req_ctx).await?
+            }
+            StacksTx::ContractCall(ContractCall::SettlementRotateKeys(contract)) => {
                 contract.validate(ctx, &req_ctx).await?
             }
             StacksTx::SmartContract(smart_contract) => {

@@ -12,10 +12,45 @@ use crate::{
     },
 };
 use bitcoin::hashes::Hash as _;
+use sbtc::signer_utxo_keys::BitcoinSignerKeySet;
 
 pub struct PgWrite;
 
 impl PgWrite {
+    pub async fn write_signer_utxo_key_set<'e, E>(
+        executor: &'e mut E,
+        key_set: &BitcoinSignerKeySet,
+    ) -> Result<(), Error>
+    where
+        &'e mut E: sqlx::PgExecutor<'e>,
+    {
+        let key_set_id = model::KeySetId::from_signer_utxo_key_set(key_set);
+        let script_pubkey = model::ScriptPubKey::from(key_set.script_pubkey());
+        sqlx::query(
+            r#"
+            INSERT INTO sbtc_signer.signer_key_sets (
+                key_set_id, script_version, script_pubkey,
+                signer_public_keys, signatures_required
+            ) VALUES ($1, 'v3', $2, $3, $4)
+            ON CONFLICT (key_set_id) DO NOTHING
+            "#,
+        )
+        .bind(key_set_id)
+        .bind(script_pubkey)
+        .bind(
+            key_set
+                .public_keys()
+                .iter()
+                .map(PublicKeyXOnly::from)
+                .collect::<Vec<_>>(),
+        )
+        .bind(i32::from(key_set.signatures_required()))
+        .execute(executor)
+        .await
+        .map_err(Error::SqlxQuery)?;
+        Ok(())
+    }
+
     /// Persist a signer key set unless its stable identifier already exists.
     async fn write_signer_key_set<'e, E>(
         executor: &'e mut E,
@@ -1124,23 +1159,10 @@ impl PgWrite {
 }
 
 impl DbWrite for PgStore {
-    async fn write_custody_key_set(
-        &self,
-        key_set: &sbtc::custody::CustodyKeySet,
-    ) -> Result<(), Error> {
-        PgWrite::write_custody_key_set(self.get_connection().await?.as_mut(), key_set).await
+    async fn write_signer_utxo_key_set(&self, key_set: &BitcoinSignerKeySet) -> Result<(), Error> {
+        PgWrite::write_signer_utxo_key_set(self.get_connection().await?.as_mut(), key_set).await
     }
 
-    async fn write_custody_key(&self, key: &model::CustodyKey) -> Result<(), Error> {
-        PgWrite::write_custody_key(self.get_connection().await?.as_mut(), key).await
-    }
-
-    async fn write_sweep_settlement(
-        &self,
-        settlement: &model::SweepSettlement,
-    ) -> Result<(), Error> {
-        PgWrite::write_sweep_settlement(self.get_connection().await?.as_mut(), settlement).await
-    }
     async fn write_signer_key_set(&self, key_set: &model::SignerKeySet) -> Result<(), Error> {
         PgWrite::write_signer_key_set(self.get_connection().await?.as_mut(), key_set).await
     }
@@ -1312,23 +1334,10 @@ impl DbWrite for PgStore {
 }
 
 impl DbWrite for PgTransaction<'_> {
-    async fn write_custody_key_set(
-        &self,
-        key_set: &sbtc::custody::CustodyKeySet,
-    ) -> Result<(), Error> {
-        PgWrite::write_custody_key_set(self.tx.lock().await.as_mut(), key_set).await
+    async fn write_signer_utxo_key_set(&self, key_set: &BitcoinSignerKeySet) -> Result<(), Error> {
+        PgWrite::write_signer_utxo_key_set(self.tx.lock().await.as_mut(), key_set).await
     }
 
-    async fn write_custody_key(&self, key: &model::CustodyKey) -> Result<(), Error> {
-        PgWrite::write_custody_key(self.tx.lock().await.as_mut(), key).await
-    }
-
-    async fn write_sweep_settlement(
-        &self,
-        settlement: &model::SweepSettlement,
-    ) -> Result<(), Error> {
-        PgWrite::write_sweep_settlement(self.tx.lock().await.as_mut(), settlement).await
-    }
     async fn write_signer_key_set(&self, key_set: &model::SignerKeySet) -> Result<(), Error> {
         let mut tx = self.tx.lock().await;
         PgWrite::write_signer_key_set(tx.as_mut(), key_set).await

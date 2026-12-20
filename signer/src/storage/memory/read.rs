@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use sbtc::signer_utxo_keys::BitcoinSignerKeySet;
 use sha2::{Digest as _, Sha256};
 
 use crate::{
@@ -34,12 +35,9 @@ fn signer_utxo_key_sets(store: &Store) -> BTreeMap<bitcoin::ScriptBuf, SignerUtx
                         stored_key_set.signatures_required,
                     ))
                 }
-                model::KeySetId::V3(_) => SignerUtxoKeySet::V3(
-                    store
-                        .custody_key_sets
-                        .get(&stored_key_set.key_set_id)?
-                        .clone(),
-                ),
+                model::KeySetId::V3(_) => {
+                    SignerUtxoKeySet::V3(stored_key_set.bitcoin_signer_key_set().ok()??)
+                }
             };
             Some((stored_key_set.script_pubkey.clone().into(), key_set))
         })
@@ -47,33 +45,59 @@ fn signer_utxo_key_sets(store: &Store) -> BTreeMap<bitcoin::ScriptBuf, SignerUtx
 }
 
 impl DbRead for SharedStore {
-    async fn get_custody_key(
-        &self,
-        public_key: &PublicKey,
-    ) -> Result<Option<model::CustodyKey>, Error> {
-        let store = self.lock().await;
-        Ok(store.custody_keys.get(public_key).cloned())
-    }
-
-    async fn get_custody_key_set(
+    async fn get_signer_utxo_key_set(
         &self,
         key_set_id: &model::KeySetId,
-    ) -> Result<Option<sbtc::custody::CustodyKeySet>, Error> {
-        Ok(self.lock().await.custody_key_sets.get(key_set_id).cloned())
+    ) -> Result<Option<BitcoinSignerKeySet>, Error> {
+        let store = self.lock().await;
+        store
+            .signer_key_sets
+            .get(key_set_id)
+            .map(|(_, row)| row.bitcoin_signer_key_set())
+            .transpose()
+            .map(|result| result.flatten())
     }
 
-    async fn get_sweep_settlements_spending(
+    async fn get_canonical_sweep_spending(
         &self,
+        chain_tip: &model::BitcoinBlockHash,
+        min_height: BitcoinBlockHeight,
         prevout: &bitcoin::OutPoint,
-    ) -> Result<Vec<model::SweepSettlement>, Error> {
-        Ok(self
-            .lock()
-            .await
-            .sweep_settlements
-            .values()
-            .filter(|settlement| &settlement.prevout == prevout)
-            .cloned()
-            .collect())
+    ) -> Result<Option<model::BitcoinTxRef>, Error> {
+        let store = self.lock().await;
+        let canonical = std::iter::successors(store.bitcoin_blocks.get(chain_tip), |block| {
+            store.bitcoin_blocks.get(&block.parent_hash)
+        })
+        .take_while(|block| block.block_height >= min_height)
+        .map(|block| block.block_hash)
+        .collect::<HashSet<_>>();
+        Ok(store
+            .bitcoin_prevouts
+            .iter()
+            .filter(|(_, inputs)| {
+                inputs.iter().any(|input| {
+                    input.prevout_txid == prevout.txid.into()
+                        && input.prevout_output_index == prevout.vout
+                })
+            })
+            .flat_map(|(txid, _)| {
+                store
+                    .bitcoin_transactions_to_blocks
+                    .get(txid)
+                    .into_iter()
+                    .flatten()
+                    .filter(|block_hash| canonical.contains(block_hash))
+                    .map(|block_hash| model::BitcoinTxRef {
+                        txid: *txid,
+                        block_hash: *block_hash,
+                    })
+            })
+            .min_by_key(|reference| {
+                store
+                    .bitcoin_blocks
+                    .get(&reference.block_hash)
+                    .map(|block| (block.block_height, reference.txid))
+            }))
     }
     async fn get_bitcoin_block(
         &self,
@@ -966,25 +990,22 @@ impl DbRead for SharedStore {
 }
 
 impl DbRead for InMemoryTransaction {
-    async fn get_custody_key(
-        &self,
-        public_key: &PublicKey,
-    ) -> Result<Option<model::CustodyKey>, Error> {
-        self.store.get_custody_key(public_key).await
-    }
-
-    async fn get_custody_key_set(
+    async fn get_signer_utxo_key_set(
         &self,
         key_set_id: &model::KeySetId,
-    ) -> Result<Option<sbtc::custody::CustodyKeySet>, Error> {
-        self.store.get_custody_key_set(key_set_id).await
+    ) -> Result<Option<BitcoinSignerKeySet>, Error> {
+        self.store.get_signer_utxo_key_set(key_set_id).await
     }
 
-    async fn get_sweep_settlements_spending(
+    async fn get_canonical_sweep_spending(
         &self,
+        chain_tip: &model::BitcoinBlockHash,
+        min_height: BitcoinBlockHeight,
         prevout: &bitcoin::OutPoint,
-    ) -> Result<Vec<model::SweepSettlement>, Error> {
-        self.store.get_sweep_settlements_spending(prevout).await
+    ) -> Result<Option<model::BitcoinTxRef>, Error> {
+        self.store
+            .get_canonical_sweep_spending(chain_tip, min_height, prevout)
+            .await
     }
     async fn get_bitcoin_block(
         &self,

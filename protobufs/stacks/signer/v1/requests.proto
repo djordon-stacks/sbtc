@@ -40,6 +40,8 @@ message StacksTransactionSignRequest {
     SettleSweep settle = 14;
     // The `reject` contract call of sbtc-settlement
     RejectExpiredWithdrawal reject_expired_withdrawal = 15;
+    // The `rotate-keys` contract call of sbtc-settlement
+    SettlementRotateKeys settlement_rotate_keys = 16;
   }
 }
 
@@ -85,7 +87,7 @@ message SettlementContractDeploy {
 
 // The `set-signers-utxo` contract call of sbtc-settlement.
 message SetSignersUtxo {
-  // The signers' UTXO that the first hidden-key sweep spends.
+  // The signers' UTXO that the first v3 sweep spends.
   bitcoin.OutPoint outpoint = 1;
   // The height of the bitcoin block that confirmed it.
   uint64 height = 2;
@@ -228,4 +230,17 @@ message RotateKeys {
   // The Bitcoin block hash uniquely identifying a v2 rotation. Exactly one
   // of this field and aggregate_key is populated.
   bitcoin.BitcoinBlockHash bitcoin_block_hash = 5;
+  reserved 6, 7;
+  reserved "epoch_height", "periodic";
+}
+
+// The `rotate-keys` contract call of sbtc-settlement, which rotates the
+// registry to the signers' epoch keys.
+message SettlementRotateKeys {
+  // The new signer set.
+  repeated crypto.PublicKey new_keys = 1;
+  // The number of signatures required for the multi-sig wallet.
+  uint32 signatures_required = 2;
+  // The address that deployed sbtc-settlement.
+  stacks.StacksAddress deployer = 3;
 }

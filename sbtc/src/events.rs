@@ -495,6 +495,7 @@ impl RawTupleData {
     /// version == 0x04 and (len hashbytes) == 20 => P2WPKH
     /// version == 0x05 and (len hashbytes) == 32 => P2WSH
     /// version == 0x06 and (len hashbytes) == 32 => P2TR
+    /// version == 0x07 and (len hashbytes) == 32 => P2MR
     /// ```
     ///
     /// Also see <https://docs.stacks.co/clarity/functions#get-burn-block-info>
@@ -574,6 +575,11 @@ impl RawTupleData {
     /// To specify this address type in the `initiate-withdrawal-request`
     /// contract call, the `version` is 0x06 and the `hashbytes` is the
     /// "tweaked" public key.
+    ///
+    /// ## P2MR
+    ///
+    /// BIP 360 uses a 32-byte Merkle root as a version 2 witness program.
+    /// For this address type, `version` is 0x07 and `hashbytes` is the root.
     fn try_into_script_pub_key(mut self) -> Result<ScriptBuf, EventError> {
         let version = self.remove_buff("version")?;
         let hash_bytes_buf = self.remove_buff("hashbytes")?;
@@ -621,6 +627,12 @@ impl RawTupleData {
             // version == 0x06 and (len hashbytes) == 32 => P2TR
             [0x06] if hash_bytes.len() == 32 => {
                 let program = WitnessProgram::new(WitnessVersion::V1, hash_bytes)
+                    .map_err(EventError::InvalidWitnessProgram)?;
+                Ok(ScriptBuf::new_witness_program(&program))
+            }
+            // version == 0x07 and (len hashbytes) == 32 => P2MR
+            [0x07] if hash_bytes.len() == 32 => {
+                let program = WitnessProgram::new(WitnessVersion::V2, hash_bytes)
                     .map_err(EventError::InvalidWitnessProgram)?;
                 Ok(ScriptBuf::new_witness_program(&program))
             }
@@ -1137,6 +1149,11 @@ mod tests {
         TWEAKED_PUBLIC_KEY.serialize(),
         ScriptBuf::new_p2tr_tweaked(*TWEAKED_PUBLIC_KEY);
     "P2TR")]
+    #[test_case(
+        vec![0x07],
+        [1; 32],
+        ScriptBuf::new_witness_program(&WitnessProgram::new(WitnessVersion::V2, &[1; 32]).unwrap());
+    "P2MR")]
     fn recipient_to_script_pub_key<const N: usize>(
         version: Vec<u8>,
         hash: [u8; N],
@@ -1156,8 +1173,9 @@ mod tests {
 
     #[test_case(vec![0x06], [1; 33]; "hash 33 bytes P2TR")]
     #[test_case(vec![0x06], [1; 20]; "hash 20 bytes P2TR")]
-    #[test_case(vec![0x07], [1; 20]; "incorrect version 1")]
-    #[test_case(vec![0x07], [1; 32]; "incorrect version 2")]
+    #[test_case(vec![0x07], [1; 20]; "bad p2mr hash length")]
+    #[test_case(vec![0x07], [1; 31]; "bad p2mr hash length 2")]
+    #[test_case(vec![0x08], [1; 32]; "unknown version")]
     #[test_case(vec![0x05], [1; 20]; "bad p2wsh hash length")]
     #[test_case(vec![0x00], [1; 32]; "bad p2pkh 1")]
     #[test_case(vec![0x00], [1; 21]; "bad p2pkh 2")]

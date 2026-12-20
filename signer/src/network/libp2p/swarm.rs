@@ -1184,7 +1184,6 @@ mod tests {
             request_package: request_package.clone(),
             fee_rate: 0.0,
             last_fees: None,
-            announcements: Vec::new(),
         };
         let packager_presign_size =
             proto::BitcoinPreSignRequest::from(packager_presign).encoded_len();
@@ -1201,7 +1200,6 @@ mod tests {
                 total: u64::MAX,
                 rate: 25.1234567,
             }),
-            announcements: Vec::new(),
         };
 
         let signed = SignerMessage {

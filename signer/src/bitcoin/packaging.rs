@@ -1576,7 +1576,6 @@ mod tests {
             request_package: Vec::new(),
             fee_rate: 0.0,
             last_fees: None,
-            announcements: Vec::new(),
         });
 
         // With a large PSR (~MAX_PRESIGN_REQUEST_SIZE bytes) the length
@@ -1598,7 +1597,6 @@ mod tests {
             }],
             fee_rate: 25.0,
             last_fees: Some(proto::Fees { total: u64::MAX, rate: 25.0 }),
-            announcements: Vec::new(),
         };
         let large_overhead = measure_overhead(large_presign_request);
 
@@ -1721,7 +1719,6 @@ mod tests {
             request_package,
             fee_rate: 0.0,
             last_fees: None,
-            announcements: Vec::new(),
         };
 
         let proto_presign = crate::proto::BitcoinPreSignRequest::from(presign.clone());

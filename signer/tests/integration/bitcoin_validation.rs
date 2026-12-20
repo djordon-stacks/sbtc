@@ -172,7 +172,6 @@ async fn one_tx_per_request_set(
         }],
         fee_rate: TEST_FEE_RATE,
         last_fees: None,
-        announcements: Vec::new(),
     };
 
     let btc_ctx = BitcoinTxContext {
@@ -293,7 +292,6 @@ async fn one_invalid_deposit_invalidates_tx() {
         }],
         fee_rate: TEST_FEE_RATE,
         last_fees: None,
-        announcements: Vec::new(),
     };
 
     let btc_ctx = BitcoinTxContext {
@@ -476,7 +474,6 @@ async fn withdrawals_and_deposits_can_pass_validation(amounts: Vec<SweepAmounts>
         }],
         fee_rate: TEST_FEE_RATE,
         last_fees: None,
-        announcements: Vec::new(),
     };
 
     let btc_ctx = BitcoinTxContext {
@@ -600,7 +597,6 @@ async fn swept_withdrawals_fail_validation() {
         }],
         fee_rate: TEST_FEE_RATE,
         last_fees: None,
-        announcements: Vec::new(),
     };
 
     let btc_ctx = BitcoinTxContext {
@@ -735,7 +731,6 @@ async fn cannot_sign_deposit_is_ok() {
         }],
         fee_rate: TEST_FEE_RATE,
         last_fees: None,
-        announcements: Vec::new(),
     };
 
     let btc_ctx = BitcoinTxContext {
@@ -887,7 +882,6 @@ async fn sighashes_match_from_sbtc_requests_object() {
         }],
         fee_rate: TEST_FEE_RATE,
         last_fees: None,
-        announcements: Vec::new(),
     };
 
     let btc_ctx = BitcoinTxContext {
@@ -1045,7 +1039,6 @@ async fn outcome_is_independent_of_input_order() {
         }],
         fee_rate: TEST_FEE_RATE,
         last_fees: None,
-        announcements: Vec::new(),
     };
 
     let btc_ctx = BitcoinTxContext {

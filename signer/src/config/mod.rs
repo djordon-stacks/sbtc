@@ -5,7 +5,6 @@ use config::Environment;
 use config::File;
 use libp2p::Multiaddr;
 use libp2p::multiaddr::Protocol;
-use sbtc::signer_utxo_keys::SignerKeySeed;
 use serde::Deserialize;
 use stacks_common::types::chainstate::StacksAddress;
 use std::collections::BTreeSet;
@@ -26,7 +25,6 @@ use crate::config::serialization::p2p_multiaddr_deserializer_vec;
 use crate::config::serialization::parse_optional_stacks_address;
 use crate::config::serialization::parse_stacks_address;
 use crate::config::serialization::private_key_deserializer;
-use crate::config::serialization::signer_key_seed_deserializer;
 use crate::config::serialization::url_deserializer_single;
 use crate::config::serialization::url_deserializer_vec;
 use crate::error::Error;
@@ -407,32 +405,28 @@ impl Validatable for EmilyClientConfig {
     }
 }
 
-/// Configuration for signer UTXO rotation.
+/// Configuration for moving sBTC to the settlement contracts.
 ///
 /// See `contracts/SETTLEMENT.md`.
 #[derive(Deserialize, Clone, Debug)]
-pub struct SignerKeyRotationConfig {
-    /// The 32-byte secret seed, hex encoded, that this signer derives its
-    /// signer UTXO keys from. It must be generated independently of the
-    /// signer's private key and backed up separately.
-    #[serde(deserialize_with = "signer_key_seed_deserializer")]
-    pub signer_key_seed: SignerKeySeed,
-    /// The Bitcoin height from which the signers deploy the settlement
-    /// contracts and hand the protocol over to them.
+pub struct SettlementConfig {
+    /// The Bitcoin height from which the signers make settlement sweeps
+    /// and move the protocol to the settlement contracts. They deploy the
+    /// contracts before then, as soon as this is configured.
     pub activation_height: BitcoinBlockHeight,
     /// The address that deploys the settlement contracts. Defaults to
     /// `signer.deployer`. The signers can only deploy them when their
     /// Stacks wallet has this address.
     #[serde(default, deserialize_with = "parse_optional_stacks_address")]
-    pub settlement_deployer: Option<StacksAddress>,
+    pub deployer: Option<StacksAddress>,
 }
 
 /// Signer-specific configuration
 #[derive(Deserialize, Clone, Debug)]
 pub struct SignerConfig {
-    /// Signer UTXO rotation, disabled when absent.
+    /// The move to the settlement contracts, disabled when absent.
     #[serde(default)]
-    pub signer_key_rotation: Option<SignerKeyRotationConfig>,
+    pub settlement: Option<SettlementConfig>,
     /// Activation height for v2 signer UTXOs.
     #[serde(default)]
     pub v2_signing_block_height: Option<BitcoinBlockHeight>,
@@ -553,9 +547,11 @@ impl Validatable for SignerConfig {
             return Err(ConfigError::Message(err.to_string()));
         }
 
-        if self.deployer.is_mainnet() != self.network.is_mainnet() {
-            let err = SignerConfigError::NetworkDeployerMismatch;
-            return Err(ConfigError::Message(err.to_string()));
+        for deployer in [&self.deployer, &self.settlement_deployer()] {
+            if deployer.is_mainnet() != self.network.is_mainnet() {
+                let err = SignerConfigError::NetworkDeployerMismatch;
+                return Err(ConfigError::Message(err.to_string()));
+            }
         }
         // At least perform a simple check to see if the database endpoint is
         // valid for the supported database drivers. We only support PostgreSQL
@@ -641,19 +637,18 @@ impl SignerConfig {
         block_height >= self.v2_signing_block_height()
     }
 
-    /// Return whether the signers should hand the protocol over to the
-    /// settlement contracts at this height.
-    pub fn is_signer_key_rotation_active(&self, block_height: BitcoinBlockHeight) -> bool {
-        self.signer_key_rotation
+    /// Return whether the settlement activation height has passed.
+    pub fn is_settlement_activated(&self, block_height: BitcoinBlockHeight) -> bool {
+        self.settlement
             .as_ref()
             .is_some_and(|config| block_height >= config.activation_height)
     }
 
     /// The address that deploys the settlement contracts.
     pub fn settlement_deployer(&self) -> StacksAddress {
-        self.signer_key_rotation
+        self.settlement
             .as_ref()
-            .and_then(|config| config.settlement_deployer.clone())
+            .and_then(|config| config.deployer.clone())
             .unwrap_or_else(|| self.deployer.clone())
     }
 
@@ -1611,28 +1606,20 @@ mod tests {
         );
     }
 
-    /// Signer UTXO rotation starts at its configured Bitcoin height.
+    /// The move to the settlement contracts starts at its configured
+    /// Bitcoin height.
     #[test]
-    fn signer_key_rotation_activation_is_height_gated() {
+    fn settlement_activation_is_height_gated() {
         clear_env();
         let mut settings = Settings::new_from_default_config().unwrap();
-        assert!(
-            !settings
-                .signer
-                .is_signer_key_rotation_active(100_u64.into())
-        );
+        assert!(!settings.signer.is_settlement_activated(100_u64.into()));
 
-        settings.signer.signer_key_rotation = Some(SignerKeyRotationConfig {
-            signer_key_seed: [1_u8; 32].into(),
+        settings.signer.settlement = Some(SettlementConfig {
             activation_height: 100_u64.into(),
-            settlement_deployer: None,
+            deployer: None,
         });
-        assert!(!settings.signer.is_signer_key_rotation_active(99_u64.into()));
-        assert!(
-            settings
-                .signer
-                .is_signer_key_rotation_active(100_u64.into())
-        );
+        assert!(!settings.signer.is_settlement_activated(99_u64.into()));
+        assert!(settings.signer.is_settlement_activated(100_u64.into()));
     }
 
     #[test]
@@ -1989,6 +1976,27 @@ mod tests {
             Settings::new_from_default_config(),
             Err(ConfigError::Message(msg)) if msg == SignerConfigError::NetworkDeployerMismatch.to_string()
         ));
+    }
+
+    /// The settlement contracts' deployer must match the network too.
+    #[test_case::test_case(false, true; "testnet deployer")]
+    #[test_case::test_case(true, false; "mainnet deployer")]
+    fn settlement_deployer_matches_network(is_mainnet: bool, is_valid: bool) {
+        clear_env();
+
+        let address = StacksAddress::burn_address(is_mainnet);
+        set_var("SIGNER_SIGNER__NETWORK", "regtest");
+        set_var("SIGNER_SIGNER__SETTLEMENT__ACTIVATION_HEIGHT", "100");
+        set_var("SIGNER_SIGNER__SETTLEMENT__DEPLOYER", address.to_string());
+
+        let result = Settings::new_from_default_config();
+        if is_valid {
+            let settlement = result.unwrap().signer.settlement.unwrap();
+            assert_eq!(settlement.deployer, Some(address));
+        } else {
+            let expected = SignerConfigError::NetworkDeployerMismatch.to_string();
+            assert!(matches!(result, Err(ConfigError::Message(msg)) if msg == expected));
+        }
     }
 
     #[test_case::test_case(NetworkKind::Mainnet; "mainnet")]

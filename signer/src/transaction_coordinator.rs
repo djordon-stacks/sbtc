@@ -33,6 +33,7 @@ use crate::bitcoin::utxo::SignatureCollector;
 use crate::bitcoin::utxo::SignerUtxoKeySet;
 use crate::bitcoin::utxo::UnsignedMockTransaction;
 use crate::bitcoin::utxo::V2Input;
+use crate::bitcoin::utxo::settlement_lock_time;
 use crate::config::NetworkKind;
 use crate::context::Context;
 use crate::context::P2PEvent;
@@ -62,7 +63,6 @@ use crate::metrics::STACKS_BLOCKCHAIN;
 use crate::network;
 use crate::rotation_readiness::num_ready_signers;
 use crate::signature::TaprootSignature;
-use crate::signer_utxo_keys::registry_private_key;
 use crate::stacks::api::FeePriority;
 use crate::stacks::api::StacksEpochStatus;
 use crate::stacks::api::StacksInteract as _;
@@ -85,10 +85,10 @@ use crate::stacks::contracts::StxTransferV1;
 use crate::stacks::settlement;
 use crate::stacks::settlement::RejectExpiredWithdrawal;
 use crate::stacks::settlement::SETTLEMENT_CONTRACTS;
-use crate::stacks::settlement::SetSignersUtxo;
 use crate::stacks::settlement::SettlementContractDeploy;
-use crate::stacks::settlement::UpdateProtocolContract;
-use crate::stacks::settlement::settlement_rotates_keys;
+use crate::stacks::settlement::SettlementUtxo;
+use crate::stacks::settlement::UnsettledSweep;
+use crate::stacks::settlement::makes_settlement_sweeps;
 use crate::stacks::wallet::MultisigTx;
 use crate::stacks::wallet::SignerWallet;
 use crate::storage::DbRead;
@@ -103,6 +103,7 @@ use sbtc::WITHDRAWAL_MIN_CONFIRMATIONS;
 use sbtc::derive_signing_public_key;
 
 use bitcoin::Witness;
+use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash as _;
 use wsts::net::SignatureType;
 use wsts::state_machine::OperationResult as WstsOperationResult;
@@ -112,6 +113,18 @@ use wsts::state_machine::coordinator::State as WstsCoordinatorState;
 /// The rejection reason for a transaction that is rejected from the mempool
 /// because of a conflicting nonce.
 const REJECTION_REASON_CONFLICTING_NONCE_IN_MEMPOOL: &str = "ConflictingNonceInMempool";
+
+/// The most `settle` calls to submit in a tenure. Stacks nodes keep at most
+/// 25 pending transactions from an account in their mempool.
+const MAX_SETTLES_PER_TENURE: usize = 25;
+
+/// The longest to wait in a tenure for the original contracts to complete
+/// the last requests before activating the settlement contracts. If it takes
+/// longer, the next coordinator tries again.
+const COMPLETION_WAIT_MAX_DURATION: Duration = Duration::from_secs(60);
+
+/// How often to check whether those requests are completed.
+const COMPLETION_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 /// The target confirmation block used in case of package construction retry.
 ///
@@ -438,37 +451,6 @@ where
             tracing::warn!(%error, "failed to recover STX from old signer principals");
         }
 
-        // From the activation height the signers hand sBTC over to the
-        // settlement contracts. They make no sweeps until that is done,
-        // and after it every sweep is a v3 sweep that anyone can
-        // settle on Stacks, so there are no more multisig completions.
-        let signer_key_rotation_active = self
-            .context
-            .config()
-            .signer
-            .is_signer_key_rotation_active(bitcoin_chain_tip.block_height);
-        if signer_key_rotation_active {
-            if !self.coordinate_handoff(&bitcoin_chain_tip, &wallet).await? {
-                return Ok(());
-            }
-            let bitcoin_signer_set =
-                BitcoinSignerSet::load(&self.context, &bitcoin_chain_tip).await?;
-            let bitcoin_processing_fut = self.construct_and_sign_bitcoin_sbtc_transactions(
-                &bitcoin_chain_tip,
-                &bitcoin_signer_set,
-            );
-            if let Err(error) = bitcoin_processing_fut.await {
-                tracing::error!(%error, "failed to construct and sign bitcoin transactions");
-            }
-            if let Err(error) = self
-                .submit_settlement_transactions(&bitcoin_chain_tip, &wallet)
-                .await
-            {
-                tracing::warn!(%error, "failed to submit settlement transactions");
-            }
-            return Ok(());
-        }
-
         let bitcoin_signer_set = BitcoinSignerSet::load(&self.context, &bitcoin_chain_tip).await?;
         let bitcoin_processing_fut = self
             .construct_and_sign_bitcoin_sbtc_transactions(&bitcoin_chain_tip, &bitcoin_signer_set);
@@ -477,123 +459,152 @@ where
             tracing::error!(%error, "failed to construct and sign bitcoin transactions");
         }
 
-        self.construct_and_sign_stacks_response_transactions(&bitcoin_chain_tip, &wallet)
-            .await?;
+        if self.context.state().settlement_active() {
+            let settlement_fut = self.submit_settlement_transactions(&bitcoin_chain_tip, &wallet);
+            if let Err(error) = settlement_fut.await {
+                tracing::warn!(%error, "failed to submit settlement transactions");
+            }
+        } else {
+            self.construct_and_sign_stacks_response_transactions(&bitcoin_chain_tip, &wallet)
+                .await?;
+            let settlement_fut = self.prepare_settlement(&bitcoin_chain_tip, &wallet);
+            if let Err(error) = settlement_fut.await {
+                tracing::warn!(%error, "could not deploy or activate the settlement contracts");
+            }
+        }
         tracing::debug!("coordinator tenure completed successfully");
 
         Ok(())
     }
 
-    /// Move sBTC to the settlement contracts, one step per tenure.
+    /// Deploy the settlement contracts, or once they are deployed and the
+    /// activation height has passed, activate them.
     ///
-    /// The steps are: deploy the settlement contracts from the signers'
-    /// wallet, complete everything swept before the activation height,
-    /// set the signers' UTXO in `sbtc-settlement`, and move the deposit
-    /// and withdrawal roles. Each step waits for the one before it to
-    /// confirm, since the signers validate each against the chain.
-    /// Returns whether the hand-off is complete.
+    /// This runs last in every tenure until the contracts are active, so
+    /// that it never holds up sweeps or completions.
     #[tracing::instrument(skip_all)]
-    async fn coordinate_handoff(
+    async fn prepare_settlement(
         &mut self,
-        bitcoin_chain_tip: &model::BitcoinBlockRef,
+        chain_tip: &model::BitcoinBlockRef,
         wallet: &SignerWallet,
-    ) -> Result<bool, Error> {
-        let config = self.context.config().signer.clone();
-        let settlement_deployer = config.settlement_deployer();
+    ) -> Result<(), Error> {
+        let config = &self.context.config().signer;
+        if config.settlement.is_none() {
+            return Ok(());
+        }
+        if !self.context.state().settlement_contracts_deployed() {
+            return self
+                .deploy_settlement_contracts(&chain_tip.block_hash, wallet)
+                .await;
+        }
+        if !config.is_settlement_activated(chain_tip.block_height) {
+            return Ok(());
+        }
+        self.activate_settlement(chain_tip, wallet).await
+    }
+
+    /// Deploy the settlement contracts that are not deployed yet from the
+    /// signers' wallet.
+    async fn deploy_settlement_contracts(
+        &mut self,
+        chain_tip: &model::BitcoinBlockHash,
+        wallet: &SignerWallet,
+    ) -> Result<(), Error> {
+        let config = &self.context.config().signer;
+        let sbtc_deployer = config.deployer.clone();
+        let deployer = config.settlement_deployer();
+        if wallet.address() != &deployer {
+            tracing::warn!(
+                %deployer,
+                "the settlement contracts are not deployed, and our wallet is not their configured deployer"
+            );
+            return Ok(());
+        }
+
         let stacks = self.context.get_stacks_client();
-
-        let mut undeployed = Vec::new();
         for contract in SETTLEMENT_CONTRACTS {
-            if !contract.is_deployed(&stacks, &settlement_deployer).await? {
-                undeployed.push(contract);
+            if contract.is_deployed(&stacks, &deployer).await? {
+                continue;
             }
+            let deploy = SettlementContractDeploy {
+                contract,
+                sbtc_deployer: sbtc_deployer.clone(),
+                deployer: deployer.clone(),
+            };
+            // Later contracts refer to earlier ones, so stop at a failure.
+            self.submit_multisig(chain_tip, deploy.into(), wallet)
+                .await?;
         }
-        if !undeployed.is_empty() {
-            if wallet.address() != &settlement_deployer {
-                tracing::warn!(
-                    %settlement_deployer,
-                    "the settlement contracts are not deployed, and our wallet is not their configured deployer"
-                );
-                return Ok(false);
-            }
-            for contract in undeployed {
-                let deploy = SettlementContractDeploy {
-                    contract,
-                    sbtc_deployer: config.deployer.clone(),
-                    deployer: settlement_deployer.clone(),
-                };
-                self.submit_multisig(&bitcoin_chain_tip.block_hash, deploy.into(), wallet)
-                    .await?;
-            }
-            return Ok(false);
-        }
+        Ok(())
+    }
 
-        let step = match settlement::next_handoff_step(&self.context).await? {
-            None => return Ok(true),
-            Some(step) => step,
-        };
-
-        let stacks_chain_tip = self
-            .context
-            .state()
-            .stacks_chain_tip()
-            .ok_or(Error::NoStacksChainTip)?;
-        let signatures_required = self
-            .context
-            .state()
+    /// Have the signers call `activate`, which moves the protocol to the
+    /// settlement contracts, once a settlement sweep has confirmed.
+    ///
+    /// The original contracts cannot complete requests after that, so this
+    /// first waits for the completions that this tenure submitted.
+    async fn activate_settlement(
+        &mut self,
+        chain_tip: &model::BitcoinBlockRef,
+        wallet: &SignerWallet,
+    ) -> Result<(), Error> {
+        let state = self.context.state();
+        let stacks_chain_tip = state.stacks_chain_tip().ok_or(Error::NoStacksChainTip)?;
+        let signatures_required = state
             .registry_signer_set_info()
             .ok_or(Error::NoKeyRotationEvent)?
             .signatures_required;
+        let config = &self.context.config().signer;
         let req_ctx = ReqContext {
-            chain_tip: *bitcoin_chain_tip,
+            chain_tip: *chain_tip,
             stacks_chain_tip: stacks_chain_tip.block_hash,
             context_window: self.context_window,
             origin: self.signer_public_key(),
             signatures_required,
             deployer: config.deployer.clone(),
         };
-
-        let contract_call = match step {
-            settlement::HandoffStep::SetSignersUtxo => {
-                // Everything swept before the hand-off must be completed
-                // through the old contracts first.
-                self.construct_and_sign_stacks_response_transactions(bitcoin_chain_tip, wallet)
-                    .await?;
-                let utxo =
-                    settlement::current_signers_utxo(&self.context, bitcoin_chain_tip).await?;
-                let call = SetSignersUtxo {
-                    utxo,
-                    deployer: settlement_deployer,
-                };
-                ContractCall::SetSignersUtxo(Box::new(call))
-            }
-            settlement::HandoffStep::MoveRole(role) => {
-                let call = UpdateProtocolContract {
-                    role,
-                    contract: settlement::role_contract(role, &settlement_deployer),
-                    deployer: config.deployer.clone(),
-                };
-                ContractCall::UpdateProtocolContract(Box::new(call))
-            }
+        let Some(call) = settlement::activate_call(&self.context, chain_tip).await? else {
+            tracing::info!("no settlement sweep has confirmed yet; not activating settlement");
+            return Ok(());
         };
 
-        // Every signer runs these checks, so there is no point asking
-        // them to sign until we pass them ourselves.
-        let validation = match &contract_call {
-            ContractCall::SetSignersUtxo(call) => call.validate(&self.context, &req_ctx).await,
-            ContractCall::UpdateProtocolContract(call) => {
-                call.validate(&self.context, &req_ctx).await
-            }
-            _ => Ok(()),
-        };
-        if let Err(error) = validation {
-            tracing::info!(%error, ?step, "the next hand-off step is not ready");
-            return Ok(false);
-        }
+        self.wait_for_completions(&req_ctx).await?;
+        // Every signer runs these checks, so there is no point asking them
+        // to sign until we pass them ourselves.
+        call.validate(&self.context, &req_ctx).await?;
 
-        self.submit_multisig(&bitcoin_chain_tip.block_hash, contract_call.into(), wallet)
+        let contract_tx = ContractCall::ActivateSettlement(Box::new(call)).into();
+        self.submit_multisig(&chain_tip.block_hash, contract_tx, wallet)
             .await?;
-        Ok(false)
+        Ok(())
+    }
+
+    /// Wait for the original contracts to complete every request in a
+    /// confirmed sweep that is not a settlement sweep. This returns an error
+    /// if that takes too long, or if there is a new Bitcoin block.
+    async fn wait_for_completions(&self, req_ctx: &ReqContext) -> Result<(), Error> {
+        let start = tokio::time::Instant::now();
+        let mut has_waited = false;
+        loop {
+            match settlement::check_swept_requests_completed(&self.context, req_ctx).await {
+                Ok(()) => break,
+                Err(error @ Error::SweptRequestsNotCompleted { .. }) => {
+                    let has_new_tip =
+                        self.context.state().bitcoin_chain_tip() != Some(req_ctx.chain_tip);
+                    if has_new_tip || start.elapsed() >= COMPLETION_WAIT_MAX_DURATION {
+                        return Err(error);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+            has_waited = true;
+            tokio::time::sleep(COMPLETION_POLL_INTERVAL).await;
+        }
+        // Give the other signers' Stacks nodes time to get the same block.
+        if has_waited {
+            tokio::time::sleep(COMPLETION_POLL_INTERVAL).await;
+        }
+        Ok(())
     }
 
     /// Have the signers sign a Stacks transaction from their multisig
@@ -632,11 +643,9 @@ where
         }
     }
 
-    /// Have the signers call `settle` for the next sweep, and `reject`
-    /// for expired withdrawal requests, from their multisig wallet.
-    ///
-    /// Sweeps settle in chain order, so only the sweep that spends the
-    /// signers' UTXO stored in `sbtc-settlement` can settle now.
+    /// Have the signers call `settle` for each confirmed sweep, and
+    /// `reject` for expired withdrawal requests, from their multisig
+    /// wallet.
     #[tracing::instrument(skip_all)]
     async fn submit_settlement_transactions(
         &mut self,
@@ -646,17 +655,15 @@ where
         let Some(state) = self.context.state().settlement_state() else {
             return Ok(());
         };
-        let deployer = self.context.config().signer.settlement_deployer();
+        let config = &self.context.config().signer;
+        let sbtc_deployer = config.deployer.clone();
+        let deployer = config.settlement_deployer();
 
-        if let Some(call) =
-            settlement::next_settle_call(&self.context, chain_tip, &state.utxo).await?
-        {
-            let contract_tx = ContractCall::Settle(Box::new(call)).into();
-            // submit_multisig logs failures. A failed settle leaves the
-            // rejects below valid, since the expiry height never falls.
-            let _ = self
-                .submit_multisig(&chain_tip.block_hash, contract_tx, wallet)
-                .await;
+        // A failed settle leaves the rejects below valid, since the expiry
+        // height never falls.
+        let settle_fut = self.settle_sweeps(chain_tip, &state.utxo, wallet);
+        if let Err(error) = settle_fut.await {
+            tracing::warn!(%error, "failed to settle every confirmed sweep");
         }
 
         let stacks_chain_tip = self
@@ -680,7 +687,19 @@ where
             })
             .map(|request| request.request_id)
             .collect::<BTreeSet<_>>();
+        let stacks = self.context.get_stacks_client();
         for request_id in due {
+            if self.context.state().bitcoin_chain_tip().as_ref() != Some(chain_tip) {
+                tracing::info!("new bitcoin chain tip, stopping coordinator activities");
+                return Ok(());
+            }
+            // Our database only has rejections up to the last Bitcoin block.
+            if stacks
+                .is_withdrawal_completed(&sbtc_deployer, request_id)
+                .await?
+            {
+                continue;
+            }
             let call = RejectExpiredWithdrawal {
                 request_id,
                 deployer: deployer.clone(),
@@ -693,9 +712,51 @@ where
         Ok(())
     }
 
+    /// Have the signers call `settle` for each confirmed sweep, starting
+    /// with the one that spends `stored`, the signers' UTXO stored in
+    /// `sbtc-settlement`.
+    ///
+    /// Each sweep spends the signers' UTXO that the one before it created,
+    /// and the contract settles them in that order. The transactions have
+    /// consecutive nonces, so Stacks executes them in order too. This stops
+    /// at the first failure, since the later calls would then fail, and when
+    /// there is a new Bitcoin block.
+    async fn settle_sweeps(
+        &mut self,
+        chain_tip: &model::BitcoinBlockRef,
+        stored: &SettlementUtxo,
+        wallet: &SignerWallet,
+    ) -> Result<(), Error> {
+        let mut unsettled = UnsettledSweep::first(&self.context, chain_tip, stored).await?;
+        for _ in 0..MAX_SETTLES_PER_TENURE {
+            let Some(sweep) = unsettled else {
+                break;
+            };
+            if self.context.state().bitcoin_chain_tip().as_ref() != Some(chain_tip) {
+                tracing::info!("new bitcoin chain tip, stopping coordinator activities");
+                break;
+            }
+            let Some(call) = settlement::settle_call(&self.context, &sweep).await? else {
+                break;
+            };
+            let contract_tx = ContractCall::Settle(Box::new(call)).into();
+            let result = self
+                .submit_multisig(&chain_tip.block_hash, contract_tx, wallet)
+                .await;
+            match result {
+                Ok(_) => {}
+                // An earlier tenure's transaction with this nonce is still
+                // in the mempool, most likely the call for this sweep.
+                Err(error) if is_conflicting_nonce(&error) => {}
+                Err(error) => return Err(error),
+            }
+            unsettled = sweep.next(&self.context, chain_tip).await?;
+        }
+        Ok(())
+    }
+
     /// Submit a rotation when the active DKG key, or after DKG is disabled the
     /// configured signer set, differs from the smart-contract registry.
-
     #[tracing::instrument(skip_all)]
     async fn check_and_submit_rotate_key_transaction(
         &mut self,
@@ -714,7 +775,7 @@ where
             .is_dkg_disabled(bitcoin_chain_tip.block_height);
 
         if is_dkg_disabled {
-            if settlement_rotates_keys(&self.context, bitcoin_chain_tip.block_height).await? {
+            if self.context.state().settlement_active() {
                 return self
                     .check_and_submit_settlement_rotation(bitcoin_chain_tip, wallet)
                     .await;
@@ -828,30 +889,26 @@ where
         Ok(None)
     }
 
-    /// Rotate the registry to the epoch keys through `sbtc-settlement`
-    /// once enough members of the new signer set are ready.
-    ///
-    /// Signers that have not announced an epoch key keep their old key in
-    /// the new set, so an offline signer delays nothing.
+    /// Rotate the registry to the configured signer set through
+    /// `sbtc-settlement`, once enough members of the new set are ready.
     #[tracing::instrument(skip_all)]
     async fn check_and_submit_settlement_rotation(
         &mut self,
         bitcoin_chain_tip: &model::BitcoinBlockRef,
         wallet: &SignerWallet,
     ) -> Result<Option<StacksTxId>, Error> {
-        let chain_tip = bitcoin_chain_tip.block_height;
-        let Some(rotation) = SettlementRotateKeys::load(&self.context, chain_tip).await? else {
+        let rotation = SettlementRotateKeys::new(&self.context.config().signer);
+        let registry = self.context.state().registry_signer_set_info();
+        if rotation.matches_registry(registry.as_ref()) {
             return Ok(None);
-        };
-        let num_ready = rotation
-            .num_ready_signers(&self.context, bitcoin_chain_tip)
-            .await?;
+        }
+        let num_ready = num_ready_signers(&self.context, bitcoin_chain_tip).await?;
         let num_required = rotation.num_ready_signers_required();
         if num_ready < num_required {
             tracing::info!(
                 %num_ready,
                 %num_required,
-                "not every signer is ready; not rotating keys yet"
+                "too few members of the new signer set are ready; not rotating keys yet"
             );
             return Ok(None);
         }
@@ -1599,25 +1656,24 @@ where
         }
     }
 
-    /// Move STX from old signer principals to the current one.
+    /// Move STX from old signer principals to the current one, until
+    /// `sbtc-settlement` is active.
     #[tracing::instrument(skip_all)]
     async fn recover_stx_from_old_principals(
         &mut self,
         chain_tip: &model::BitcoinBlockRef,
         wallet: &SignerWallet,
     ) -> Result<(), Error> {
+        // Once `sbtc-settlement` is active, its `rotate-keys` moves the old
+        // principal's STX to the new one.
+        if self.context.state().settlement_active() {
+            return Ok(());
+        }
+
         // Don't fund a principal that a pending rotation will replace.
-        let rotation_pending =
-            if settlement_rotates_keys(&self.context, chain_tip.block_height).await? {
-                SettlementRotateKeys::load(&self.context, chain_tip.block_height)
-                    .await?
-                    .is_some()
-            } else {
-                let target = RotateKeysV1::load(&self.context, chain_tip).await?;
-                let registry = self.context.state().registry_signer_set_info();
-                !target.matches_registry(registry.as_ref())
-            };
-        if rotation_pending {
+        let target = RotateKeysV1::load(&self.context, chain_tip).await?;
+        let registry = self.context.state().registry_signer_set_info();
+        if !target.matches_registry(registry.as_ref()) {
             return Ok(());
         }
 
@@ -1633,40 +1689,16 @@ where
             )
         });
 
+        // Only registry signers that we can reach will sign.
+        let state = self.context.state();
         let candidates = stx_recovery_candidates(
             signer_sets,
             wallet.address(),
             self.context.config().signer.network,
-            |_| true,
+            |key| wallet.public_keys().contains(key) && state.current_signer_set().is_signer(key),
         );
 
-        // A wallet can be recovered if a threshold of its keys are network
-        // keys of reachable signers. Old epoch keys are not network keys,
-        // so we also try a wallet that holds one of our epoch keys, and
-        // the signing round checks the threshold.
         for origin_wallet in candidates {
-            let current_signer_set = self.context.state().current_signer_set();
-            let reachable = origin_wallet
-                .public_keys()
-                .iter()
-                .filter(|key| {
-                    wallet.public_keys().contains(key) && current_signer_set.is_signer(key)
-                })
-                .count();
-            let has_threshold = reachable >= usize::from(origin_wallet.signatures_required());
-            let is_member = |key: &PublicKey| origin_wallet.public_keys().contains(key);
-            let holds_our_key = !has_threshold
-                && registry_private_key(
-                    &self.context,
-                    self.private_key,
-                    chain_tip.block_height,
-                    is_member,
-                )
-                .await
-                .is_ok();
-            if !has_threshold && !holds_our_key {
-                continue;
-            }
             let origin = origin_wallet.address().clone();
             let recover_fut = self.recover_stx(chain_tip, &origin_wallet, wallet.address());
             if let Err(error) = recover_fut.await {
@@ -2034,12 +2066,6 @@ where
                 self.coordinate_independent_signatures(bitcoin_chain_tip, collector)
                     .await?
             }
-            SignerUtxoKeySet::V3(key_set) => {
-                let input = V2Input::SignerUtxo(key_set.key_set());
-                let collector = SignatureCollector::new(input, sighashes.signers);
-                self.coordinate_independent_signatures(bitcoin_chain_tip, collector)
-                    .await?
-            }
         };
 
         metrics::histogram!(
@@ -2140,8 +2166,8 @@ where
         response
     }
 
-    /// Collect independent BIP340 signatures for a v2 input, or for a v3
-    /// signers' UTXO, and return its witness.
+    /// Collect independent BIP340 signatures for a v2 input and return its
+    /// witness.
     async fn coordinate_independent_signatures(
         &mut self,
         bitcoin_chain_tip: &model::BitcoinBlockHash,
@@ -2178,14 +2204,7 @@ where
                     continue;
                 }
 
-                // A response names its key when it does not come from the
-                // sender's network key.
-                let signing_key = match response.public_key {
-                    Some(public_key) => {
-                        secp256k1::PublicKey::from(public_key).x_only_public_key().0
-                    }
-                    None => derive_signing_public_key(signer_public_key.into()),
-                };
+                let signing_key = derive_signing_public_key(signer_public_key.into());
                 match collector.add_signature(signing_key, response.signature) {
                     Ok(Some(witness)) => return Ok(witness),
                     Ok(None) => {}
@@ -2456,28 +2475,6 @@ where
         given_key_is_coordinator(signer_public_key, bitcoin_chain_tip, &signer_public_keys)
     }
 
-    /// Load the signer UTXO state for a settlement sweep, which locks the
-    /// next signers' UTXO to the public `/0/0` children of the registry
-    /// keys.
-    #[tracing::instrument(skip_all)]
-    pub async fn get_settlement_btc_state(
-        &self,
-        chain_tip: &model::BitcoinBlockRef,
-        signer_set: &BitcoinSignerSet,
-    ) -> Result<utxo::SignerBtcState, Error> {
-        let mut output_set = signer_set.clone();
-        let settlement = output_set
-            .load_settlement(&self.context, chain_tip.block_height)
-            .await?
-            .ok_or(Error::MissingSignerUtxoKeySet)?;
-        let mut state = self
-            .get_btc_state(chain_tip, &output_set.output_key_set()?)
-            .await?;
-        state.op_return_version = OpReturnVersion::V3;
-        state.settlement = Some(settlement);
-        Ok(state)
-    }
-
     /// Load the signer UTXO state and choose the output key set active at the
     /// supplied Bitcoin chain tip.
     #[tracing::instrument(skip_all)]
@@ -2515,7 +2512,7 @@ where
             last_fees,
             op_return_version,
             magic_bytes: *b"T3",
-            settlement: None,
+            lock_time: LockTime::ZERO,
         })
     }
 
@@ -2605,7 +2602,7 @@ where
                 params.bitcoin_chain_tip.as_ref(),
                 params.stacks_chain_tip,
                 min_bitcoin_height,
-                if matches!(params.signer_set, BitcoinSignerSet::V3 { .. }) {
+                if params.first_screened_request_id.is_some() {
                     0
                 } else {
                     params.signer_set.signatures_required()
@@ -2835,25 +2832,20 @@ where
         )
         .await?;
 
-        // Get the current signers' BTC state.
-        let signer_state = match signer_set {
-            BitcoinSignerSet::V3 { .. } => {
-                self.get_settlement_btc_state(bitcoin_chain_tip, signer_set)
-                    .await?
-            }
-            _ => {
-                self.get_btc_state(bitcoin_chain_tip, &signer_set.output_key_set()?)
-                    .await?
-            }
-        };
-
-        // A registry rotation needs a Bitcoin sweep even without user
-        // requests, so funds leave the old exposed key set promptly.
-        if deposits.is_empty()
-            && withdrawals.is_empty()
-            && signer_state.utxo.key_set == signer_state.output_key_set
-        {
+        // If there are no pending deposit or withdrawal requests, we return
+        // `None` to signal that there is no work to be done.
+        if deposits.is_empty() && withdrawals.is_empty() {
             return Ok(None);
+        }
+
+        // Get the current signers' BTC state. From the settlement
+        // activation height, sweeps commit to their settlement data.
+        let mut signer_state = self
+            .get_btc_state(bitcoin_chain_tip, &signer_set.output_key_set())
+            .await?;
+        if makes_settlement_sweeps(&self.context, bitcoin_chain_tip.block_height) {
+            signer_state.op_return_version = OpReturnVersion::V3;
+            signer_state.lock_time = settlement_lock_time(bitcoin_chain_tip.block_height)?;
         }
 
         // The signers' UTXO may be locked by an older key set, so the
@@ -3254,14 +3246,22 @@ fn stx_recovery_candidates(
         .collect()
 }
 
+/// Return whether the Stacks node rejected a transaction because its
+/// mempool has another one with the same nonce.
+fn is_conflicting_nonce(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::StacksTxRejection(TxRejection { reason, .. })
+            if reason == REJECTION_REASON_CONFLICTING_NONCE_IN_MEMPOOL
+    )
+}
+
 /// Adjust the wallet nonce based on the error
 pub fn adjust_nonce(wallet: &SignerWallet, error: &Error) {
-    match error {
-        // For `ConflictingNonceInMempool` we don't want to decrement the nonce
-        // to avoid failing also the following submissions
-        Error::StacksTxRejection(TxRejection { reason, .. })
-            if reason == REJECTION_REASON_CONFLICTING_NONCE_IN_MEMPOOL => {}
-        _ => wallet.set_nonce(wallet.get_nonce().saturating_sub(1)),
+    // For `ConflictingNonceInMempool` we don't want to decrement the nonce
+    // to avoid failing also the following submissions
+    if !is_conflicting_nonce(error) {
+        wallet.set_nonce(wallet.get_nonce().saturating_sub(1));
     }
 }
 
@@ -3274,7 +3274,7 @@ mod tests {
     use crate::bitcoin::utxo::SignerBtcState;
     use crate::bitcoin::utxo::SignerUtxo;
     use crate::bitcoin::utxo::WithdrawalRequest;
-    use crate::config::SignerKeyRotationConfig;
+    use crate::config::SettlementConfig;
     use crate::emily_client::MockEmilyInteract;
     use crate::error::Error;
     use crate::keys::PrivateKey;
@@ -3301,7 +3301,6 @@ mod tests {
 
     use std::num::NonZeroUsize;
 
-    use bitcoin::OutPoint;
     use bitvec::array::BitArray;
     use blockstack_lib::chainstate::stacks::TransactionPayload;
     use blockstack_lib::clarity::vm::types::PrincipalData;
@@ -3524,10 +3523,9 @@ mod tests {
                 settings.signer.bootstrap_signatures_required = 1;
                 settings.signer.bootstrap_signing_set =
                     std::iter::once(settings.signer.public_key()).collect();
-                settings.signer.signer_key_rotation = Some(SignerKeyRotationConfig {
-                    signer_key_seed: [9; 32].into(),
+                settings.signer.settlement = Some(SettlementConfig {
                     activation_height: 0_u64.into(),
-                    settlement_deployer: None,
+                    deployer: None,
                 });
             })
             .build();
@@ -3573,21 +3571,6 @@ mod tests {
         for _ in 0..128 {
             let chain_tip1: BitcoinBlockRef = fake::Faker.fake_with_rng(&mut rng);
             assert!(!ev.is_coordinator(&chain_tip1.block_hash));
-        }
-
-        // Once rotations go through sbtc-settlement, the registry holds
-        // epoch keys, so the bootstrap signing set elects the coordinator.
-        ctx.state().set_settlement_state(Some(SettlementState {
-            utxo: SettlementUtxo {
-                outpoint: OutPoint::null(),
-                height: 0_u64.into(),
-                amount: 0,
-            },
-            expiry_height: 0_u64.into(),
-        }));
-        for _ in 0..10 {
-            let chain_tip: BitcoinBlockRef = fake::Faker.fake_with_rng(&mut rng);
-            assert!(ev.is_coordinator(&chain_tip.block_hash));
         }
     }
 
@@ -3638,7 +3621,7 @@ mod tests {
             last_fees: None,
             magic_bytes: *b"T3",
             op_return_version: OpReturnVersion::V1,
-            settlement: None,
+            lock_time: LockTime::ZERO,
         };
         let withdrawal = WithdrawalRequest {
             request_id: 1,
@@ -4313,6 +4296,99 @@ mod tests {
             nonce,
         });
         assert_eq!(Some(*amount), expected);
+    }
+
+    /// Recovery reads the old principal's account until `sbtc-settlement`
+    /// is active, and does nothing after that.
+    #[test_case(false, 1; "before activation")]
+    #[test_case(true, 0; "after activation")]
+    #[tokio::test]
+    async fn stx_recovery_stops_after_activation(is_active: bool, num_account_reads: usize) {
+        let mut rng = get_rng();
+        let chain_tip: BitcoinBlockRef = Faker.fake_with_rng(&mut rng);
+        let keys: Vec<PublicKey> = std::iter::repeat_with(|| Faker.fake_with_rng(&mut rng))
+            .take(3)
+            .collect();
+        let signer_set: BTreeSet<PublicKey> = keys.iter().copied().collect();
+
+        let ctx = TestContext::builder()
+            .with_in_memory_storage()
+            .with_mocked_clients()
+            .modify_settings(|settings| {
+                settings.signer.bootstrap_signing_set = signer_set.clone();
+                settings.signer.bootstrap_signatures_required = 2;
+                settings.signer.dkg_disable_block_height = Some(0u64.into());
+                settings.signer.settlement = Some(SettlementConfig {
+                    activation_height: 0u64.into(),
+                    deployer: None,
+                });
+            })
+            .build();
+        let config = ctx.config().signer.clone();
+        let state = ctx.state();
+        state.update_registry_signer_set_info(SignerSetInfo {
+            aggregate_key: Faker.fake_with_rng(&mut rng),
+            signer_set: signer_set.clone(),
+            signatures_required: 2,
+        });
+        state.update_current_signer_set(signer_set.clone());
+
+        // The same signers with another threshold have another principal.
+        let origin = SignerWallet::new(&signer_set, 3, config.network, 0).unwrap();
+        let rotation = model::KeyRotationEvent {
+            address: PrincipalData::from(origin.address().clone()).into(),
+            signer_set: keys,
+            signatures_required: 3,
+            ..Faker.fake_with_rng(&mut rng)
+        };
+        ctx.get_storage_mut()
+            .write_rotate_keys_transaction(&rotation)
+            .await
+            .unwrap();
+
+        if is_active {
+            state.set_settlement_state(Some(SettlementState {
+                utxo: SettlementUtxo {
+                    outpoint: bitcoin::OutPoint::null(),
+                    height: 0u64.into(),
+                    amount: 0,
+                },
+                expiry_height: 0u64.into(),
+            }));
+        }
+        ctx.with_stacks_client(|client| {
+            // An empty account ends the recovery after this read.
+            client
+                .expect_get_account()
+                .times(num_account_reads)
+                .returning(|_| {
+                    Box::pin(std::future::ready(Ok(AccountInfo {
+                        balance: 0,
+                        locked: 0,
+                        unlock_height: 0u64.into(),
+                        nonce: 0,
+                    })))
+                });
+        })
+        .await;
+
+        let network = WanNetwork::default();
+        let mut coordinator = TxCoordinatorEventLoop {
+            network: network.connect(&ctx).spawn(),
+            context: ctx.clone(),
+            context_window: 10,
+            private_key: config.private_key,
+            signing_round_max_duration: Duration::from_secs(10),
+            bitcoin_presign_request_max_duration: Duration::from_secs(10),
+            dkg_max_duration: Duration::from_secs(10),
+            is_epoch3: true,
+        };
+        let wallet = SignerWallet::load(&ctx).await.unwrap();
+        coordinator
+            .recover_stx_from_old_principals(&chain_tip, &wallet)
+            .await
+            .unwrap();
+        ctx.with_stacks_client(|client| client.checkpoint()).await;
     }
 
     #[test]

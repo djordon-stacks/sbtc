@@ -57,7 +57,7 @@
 ;; protocol contract types
 (define-constant WITHDRAW_ROLE 0x02)
 ;; A withdrawal request's deadline is its burn height plus this many
-;; blocks: the last root height of a package that can pay it.
+;; blocks: the last height at which the signers can sign a payment of it.
 (define-constant WITHDRAWAL_DEADLINE_BLOCKS u24)
 
 ;; One entry for each expired withdrawal request that settling a sweep
@@ -88,17 +88,23 @@
 ))
 (define-data-var min-max-fee uint INITIAL_SWEEP_FEE)
 
-;; The blocklist is a doubly linked list so signers can enumerate it in
-;; pages at a single Stacks block ID. Map membership is the withdrawal check.
-(define-data-var blocked-recipients-head
-	(optional { version: (buff 1), hashbytes: (buff 32) }) none)
-(define-data-var blocked-recipients-tail
-	(optional { version: (buff 1), hashbytes: (buff 32) }) none)
+;; The blocklist holds the output scripts of blocked addresses. A
+;; withdrawal is blocked when the list holds the script that
+;; `recipient-script` builds for its recipient. Recipients with different
+;; versions can have the same script: P2SH, P2SH-P2WPKH and P2SH-P2WSH are
+;; all `a9 14 <20 bytes> 87`, one Bitcoin address. Keying by script blocks
+;; every version of an address. Every recipient's script fits in 34 bytes,
+;; since the registry limits hashbytes to 32.
+;;
+;; It is a doubly linked list so signers can enumerate it in pages at a
+;; single Stacks block ID. Map membership is the withdrawal check.
+(define-data-var blocked-recipients-head (optional (buff 34)) none)
+(define-data-var blocked-recipients-tail (optional (buff 34)) none)
 (define-map blocked-recipients
-	{ version: (buff 1), hashbytes: (buff 32) }
+	(buff 34)
 	{
-		prev: (optional { version: (buff 1), hashbytes: (buff 32) }),
-		next: (optional { version: (buff 1), hashbytes: (buff 32) }),
+		prev: (optional (buff 34)),
+		next: (optional (buff 34)),
 	})
 ;; Bitcoin height through which the signer set last reconciled the list.
 ;; A call with no additions or removals still advances this height. It is
@@ -125,8 +131,13 @@
 	true true true true true true true true true true
 ))
 
+;; Whether the blocklist holds the output script that pays `recipient`.
+;; A recipient without one, which `validate-recipient` refuses, is not
+;; blocked.
 (define-read-only (is-blocked-recipient (recipient { version: (buff 1), hashbytes: (buff 32) }))
-	(is-some (map-get? blocked-recipients recipient))
+	(match (recipient-script recipient)
+		script (is-some (map-get? blocked-recipients script))
+		false)
 )
 
 (define-read-only (get-blocklist-bitcoin-height)
@@ -137,22 +148,22 @@
 	(var-get first-screened-request)
 )
 
-;; The cursor is the first unvisited recipient returned by the previous
-;; page. Pass none to start at the head. Read every page at the same
-;; Stacks block ID to obtain one consistent snapshot.
-(define-read-only (get-blocked-recipients
-		(cursor (optional { version: (buff 1), hashbytes: (buff 32) })))
+;; A page of up to 100 blocked output scripts, in the order they were
+;; added, and the first script after the page as the next cursor. Pass
+;; none to start at the head. Read every page at the same Stacks block ID
+;; to obtain one consistent snapshot.
+(define-read-only (get-blocked-recipients (cursor (optional (buff 34))))
 	(let (
 			(start (match cursor
-				recipient (some recipient)
+				script (some script)
 				(var-get blocked-recipients-head)))
 			(page (fold blocked-recipients-page-step BLOCKLIST_READ_TICKS {
 				node: start,
-				recipients: (list),
+				scripts: (list),
 			}))
 		)
 		(ok {
-			recipients: (get recipients page),
+			scripts: (get scripts page),
 			next: (get node page),
 		})
 	)
@@ -161,27 +172,29 @@
 (define-private (blocked-recipients-page-step
 		(tick_ bool)
 		(page {
-			node: (optional { version: (buff 1), hashbytes: (buff 32) }),
-			recipients: (list 100 { version: (buff 1), hashbytes: (buff 32) }),
+			node: (optional (buff 34)),
+			scripts: (list 100 (buff 34)),
 		}))
 	(match (get node page)
-		recipient
-		(match (map-get? blocked-recipients recipient)
+		script
+		(match (map-get? blocked-recipients script)
 			links (merge page {
 				node: (get next links),
-				recipients: (default-to (get recipients page)
-					(as-max-len? (append (get recipients page) recipient) u100)),
+				scripts: (default-to (get scripts page)
+					(as-max-len? (append (get scripts page) script) u100)),
 			})
 			(merge page { node: none }))
 		page)
 )
 
-;; Reconcile the blocklist through bitcoin-height. Removals run before
-;; additions, so an address present in both inputs ends up blocked.
-;; Duplicate additions and removals are harmless, including retries.
+;; Reconcile the blocklist through bitcoin-height. Additions and removals
+;; are output scripts, and are stored as given: a script that no recipient
+;; has blocks nothing. Removals run before additions, so a script present
+;; in both inputs ends up blocked. Duplicate additions and removals are
+;; harmless, including retries.
 (define-public (update-blocked-recipients
-		(additions (list 1000 { version: (buff 1), hashbytes: (buff 32) }))
-		(removals (list 1000 { version: (buff 1), hashbytes: (buff 32) }))
+		(additions (list 1000 (buff 34)))
+		(removals (list 1000 (buff 34)))
 		(bitcoin-height uint))
 	(begin
 		(asserts! (is-eq tx-sender (contract-call? .sbtc-registry get-current-signer-principal))
@@ -191,37 +204,33 @@
 			(>= bitcoin-height (var-get blocklist-bitcoin-height))
 			(<= bitcoin-height burn-block-height))
 			ERR_BLOCKLIST_HEIGHT)
-		(fold remove-blocked-recipient removals true)
-		(fold add-blocked-recipient additions true)
+		(fold remove-blocked-script removals true)
+		(fold add-blocked-script additions true)
 		(var-set blocklist-bitcoin-height bitcoin-height)
 		(ok true)
 	)
 )
 
 ;; Append only when absent. A live tail always has a map entry.
-(define-private (add-blocked-recipient
-		(recipient { version: (buff 1), hashbytes: (buff 32) })
-		(done bool))
-	(if (is-some (map-get? blocked-recipients recipient))
+(define-private (add-blocked-script (script (buff 34)) (done bool))
+	(if (is-some (map-get? blocked-recipients script))
 		done
 		(let ((old-tail (var-get blocked-recipients-tail)))
-			(map-set blocked-recipients recipient { prev: old-tail, next: none })
+			(map-set blocked-recipients script { prev: old-tail, next: none })
 			(match old-tail
 				tail (match (map-get? blocked-recipients tail)
 					links (map-set blocked-recipients tail
-						(merge links { next: (some recipient) }))
+						(merge links { next: (some script) }))
 					false)
-				(var-set blocked-recipients-head (some recipient)))
-			(var-set blocked-recipients-tail (some recipient))
+				(var-set blocked-recipients-head (some script)))
+			(var-set blocked-recipients-tail (some script))
 		)
 	)
 )
 
-;; Splice a present recipient out, updating its neighbors or head/tail.
-(define-private (remove-blocked-recipient
-		(recipient { version: (buff 1), hashbytes: (buff 32) })
-		(done bool))
-	(match (map-get? blocked-recipients recipient)
+;; Splice a present script out, updating its neighbors or head/tail.
+(define-private (remove-blocked-script (script (buff 34)) (done bool))
+	(match (map-get? blocked-recipients script)
 		links (begin
 			(match (get prev links)
 				previous (match (map-get? blocked-recipients previous)
@@ -235,7 +244,7 @@
 						(merge following-links { prev: (get prev links) }))
 					false)
 				(var-set blocked-recipients-tail (get prev links)))
-			(map-delete blocked-recipients recipient)
+			(map-delete blocked-recipients script)
 		)
 		done)
 )
@@ -374,30 +383,34 @@
 	(begin
 		(try! (contract-call? .sbtc-token protocol-lock (+ amount max-fee) tx-sender WITHDRAW_ROLE))
 
-		;; Validate the recipient address
-		(try! (validate-recipient recipient))
-		(asserts! (not (is-blocked-recipient recipient)) ERR_BLOCKED_RECIPIENT)
-
-		(asserts! (>= amount (get-min-amount (get version recipient))) ERR_DUST_LIMIT)
-		(asserts! (>= max-fee (var-get min-max-fee)) ERR_MAX_FEE_TOO_LOW)
-
 		(let
 			(
-				(request-id (try! (contract-call? .sbtc-registry create-withdrawal-request amount max-fee tx-sender recipient burn-block-height)))
+				;; Validate the recipient address
+				(script (try! (validated-recipient-script recipient)))
 			)
-			(map-set request-stacks-heights request-id stacks-block-height)
-			(and (is-none (var-get first-screened-request))
-				(> (var-get blocklist-bitcoin-height) u0)
-				(var-set first-screened-request
-					(some { request-id: request-id, bitcoin-height: burn-block-height })))
-			(link-pending request-id {
-				amount: amount,
-				max-fee: max-fee,
-				sender: tx-sender,
-				script: (unwrap! (recipient-script recipient) ERR_INVALID_ADDR_HASHBYTES),
-				block-height: burn-block-height,
-			})
-			(ok request-id)
+			(asserts! (is-none (map-get? blocked-recipients script)) ERR_BLOCKED_RECIPIENT)
+
+			(asserts! (>= amount (get-min-amount (get version recipient))) ERR_DUST_LIMIT)
+			(asserts! (>= max-fee (var-get min-max-fee)) ERR_MAX_FEE_TOO_LOW)
+
+			(let
+				(
+					(request-id (try! (contract-call? .sbtc-registry create-withdrawal-request amount max-fee tx-sender recipient burn-block-height)))
+				)
+				(map-set request-stacks-heights request-id stacks-block-height)
+				(and (is-none (var-get first-screened-request))
+					(> (var-get blocklist-bitcoin-height) u0)
+					(var-set first-screened-request
+						(some { request-id: request-id, bitcoin-height: burn-block-height })))
+				(link-pending request-id {
+					amount: amount,
+					max-fee: max-fee,
+					sender: tx-sender,
+					script: script,
+					block-height: burn-block-height,
+				})
+				(ok request-id)
+			)
 		)
 	)
 )
@@ -413,11 +426,11 @@
 ;;
 ;; This accepts each pending request that the sweep pays, charging it
 ;; `sweep-fee` capped at its max fee, and skips the others. A payment
-;; alone accepts a request: the signers only pay requests in packages
-;; rooted at or before their deadline, and refusing a paid request would refund it later. Then it
-;; rejects, oldest first, up to `(len REJECT_STEPS)` requests in the
-;; pending list whose deadline is before `expiry-height`, and
-;; records `sweep-fee`.
+;; alone accepts a request: the signers only sign a payment at or before
+;; the request's deadline, and refusing a paid request would refund it
+;; later. Then it rejects, oldest first, up to `(len REJECT_STEPS)` requests
+;; in the pending list whose deadline is before `expiry-height`, and records
+;; `sweep-fee`.
 ;;
 ;; Returns each request's result, `(ok fee)` or the error that made it
 ;; skip the request, and the result of each rejection it tried, in order.
@@ -511,10 +524,9 @@
 	)
 )
 
-;; The deadline of a request made at `request-height`: the last root
-;; height of a package that can pay it. Signers pay a request only while
-;; the chain tip is at or before its deadline, and a package's root is at
-;; or before the tip it was built at.
+;; The deadline of a request made at `request-height`: the last height at
+;; which the signers can sign a sweep that pays it. The sweep's locktime
+;; is the height that they sign it at.
 (define-read-only (get-withdrawal-deadline (request-height uint))
 	(+ request-height WITHDRAWAL_DEADLINE_BLOCKS)
 )
@@ -632,6 +644,15 @@
 				(is-eq (len hashbytes) u32))
 			ERR_INVALID_ADDR_HASHBYTES)
 		(ok true)
+	)
+)
+
+;; Validate a recipient and return the output script that pays it. Every
+;; recipient that `validate-recipient` accepts has one.
+(define-private (validated-recipient-script (recipient { version: (buff 1), hashbytes: (buff 32) }))
+	(begin
+		(try! (validate-recipient recipient))
+		(ok (unwrap! (recipient-script recipient) ERR_INVALID_ADDR_HASHBYTES))
 	)
 )
 

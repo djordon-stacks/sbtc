@@ -7,6 +7,7 @@ use bitcoin::Amount;
 use bitcoin::OutPoint;
 use bitcoin::ScriptBuf;
 use bitcoin::XOnlyPublicKey;
+use bitcoin::absolute;
 use bitcoin::relative::LockTime;
 use bitvec::array::BitArray;
 
@@ -22,12 +23,13 @@ use crate::bitcoin::utxo::BitcoinSignerSet;
 use crate::bitcoin::utxo::DepositSigningKey;
 use crate::bitcoin::utxo::FeeAssessment;
 use crate::bitcoin::utxo::SignerBtcState;
+use crate::bitcoin::utxo::settlement_lock_time;
 use crate::context::Context;
 use crate::context::SbtcLimits;
 use crate::error::Error;
 use crate::keys::PublicKey;
 use crate::message::BitcoinPreSignRequest;
-use crate::signer_utxo_keys::registry_private_key;
+use crate::stacks::settlement::makes_settlement_sweeps;
 use crate::storage::DbRead as _;
 use crate::storage::model::BitcoinBlockHash;
 use crate::storage::model::BitcoinBlockHeight;
@@ -41,10 +43,8 @@ use crate::storage::model::SignerVotes;
 use crate::storage::model::StacksPrincipal;
 use crate::storage::model::TaprootScriptHash;
 use sbtc::SignerKeySet;
-use sbtc::derive_signing_public_key;
-use sbtc::settlement::MAX_SETTLEMENT_DEPOSITS;
+use sbtc::error::Error as SbtcError;
 use sbtc::settlement::MAX_SETTLEMENT_WITHDRAWALS;
-use sbtc::signer_utxo_keys::SIGNER_UTXO_PACKAGE_POSITIONS;
 
 use super::utxo::DepositRequest;
 use super::utxo::InputSigners;
@@ -155,12 +155,7 @@ impl BitcoinPreSignRequest {
             .iter()
             .any(|x| x.deposits.is_empty() && x.withdrawals.is_empty());
 
-        if self.request_package.is_empty()
-            || (no_requests
-                && (self.request_package.len() != 1
-                    || !self.request_package[0].deposits.is_empty()
-                    || !self.request_package[0].withdrawals.is_empty()))
-        {
+        if no_requests || self.request_package.is_empty() {
             return Err(Error::PreSignContainsNoRequests);
         }
 
@@ -193,6 +188,23 @@ impl BitcoinPreSignRequest {
             return Err(Error::PreSignInvalidFeeRate(self.fee_rate));
         }
 
+        Ok(())
+    }
+
+    /// Check that each settlement sweep in a package is within the limits
+    /// of `sbtc-settlement`.
+    ///
+    /// Building a sweep checks this too, but we fetch a report for every
+    /// request before then. So this bounds how much work a coordinator can
+    /// give us, to 100 withdrawals in each of the package's sweeps, whose
+    /// number [`Self::pre_validation`] limits.
+    fn settlement_pre_validation(&self) -> Result<(), Error> {
+        for requests in &self.request_package {
+            let count = requests.withdrawals.len();
+            if count > MAX_SETTLEMENT_WITHDRAWALS {
+                return Err(SbtcError::TooManySettledWithdrawals(count).into());
+            }
+        }
         Ok(())
     }
 
@@ -336,6 +348,10 @@ impl BitcoinPreSignRequest {
     {
         // Let's do basic validation of the request object itself.
         self.pre_validation()?;
+        let is_settlement = makes_settlement_sweeps(ctx, btc_ctx.chain_tip_height);
+        if is_settlement {
+            self.settlement_pre_validation()?;
+        }
         let db = ctx.get_storage();
         let cache = self.fetch_all_reports(ctx, btc_ctx).await?;
 
@@ -353,59 +369,17 @@ impl BitcoinPreSignRequest {
         let last_fees =
             assess_mempool_sweep_transaction_fees(&bitcoin_client, &signer_utxo).await?;
 
-        // Settlement sweeps lock the next signers' UTXO to the public
-        // `/0/0` children of the registry keys.
-        let mut signer_set = btc_ctx.signer_set.clone();
-        let settlement = signer_set
-            .load_settlement(ctx, btc_ctx.chain_tip_height)
-            .await?
-            .map(|mut settlement| {
-                settlement.count = self.request_package.len();
-                settlement
-            });
-        if let Some(settlement) = &settlement {
-            if self.request_package.len() > SIGNER_UTXO_PACKAGE_POSITIONS {
-                return Err(Error::HiddenKeyPackageLength(self.request_package.len()));
-            }
-            for requests in &self.request_package {
-                if requests.deposits.len() > MAX_SETTLEMENT_DEPOSITS
-                    || requests.withdrawals.len() > MAX_SETTLEMENT_WITHDRAWALS
-                {
-                    return Err(Error::HiddenKeyPackageTooLarge {
-                        deposits: requests.deposits.len(),
-                        withdrawals: requests.withdrawals.len(),
-                    });
-                }
-            }
-            // Only lock funds to a key set that we can sign for.
-            let key_set = &settlement.key_set;
-            let is_member = |key: &PublicKey| {
-                let bitcoin_key = derive_signing_public_key((*key).into());
-                key_set.public_keys().contains(&bitcoin_key)
-            };
-            registry_private_key(
-                ctx,
-                ctx.config().signer.private_key,
-                btc_ctx.chain_tip_height,
-                is_member,
-            )
-            .await?;
-        }
-
-        let output_key_set = signer_set.output_key_set()?;
-        let empty_rotation = self.request_package.len() == 1
-            && self.request_package[0].deposits.is_empty()
-            && self.request_package[0].withdrawals.is_empty();
-        if empty_rotation && (settlement.is_none() || signer_utxo.key_set == output_key_set) {
-            return Err(Error::PreSignContainsNoRequests);
-        }
-        let op_return_version = if settlement.is_some() {
-            OpReturnVersion::V3
+        let (op_return_version, lock_time) = if is_settlement {
+            let lock_time = settlement_lock_time(btc_ctx.chain_tip_height)?;
+            (OpReturnVersion::V3, lock_time)
         } else {
-            ctx.config()
+            let op_return_version = ctx
+                .config()
                 .signer
-                .op_return_version(btc_ctx.chain_tip_height)
+                .op_return_version(btc_ctx.chain_tip_height);
+            (op_return_version, absolute::LockTime::ZERO)
         };
+        let output_key_set = btc_ctx.signer_set.output_key_set();
         let mut signer_state = SignerBtcState {
             fee_rate: self.fee_rate,
             utxo: signer_utxo,
@@ -413,7 +387,7 @@ impl BitcoinPreSignRequest {
             last_fees,
             op_return_version,
             magic_bytes: *b"T3",
-            settlement,
+            lock_time,
         };
         let mut outputs = Vec::new();
 
@@ -1253,6 +1227,40 @@ mod tests {
     use crate::storage::model::StacksTxId;
 
     use super::*;
+
+    /// Each settlement sweep has its own withdrawal limit, whatever the
+    /// other sweeps in the package pay, and a package has at most 25
+    /// sweeps. We check both before we fetch a report for any request.
+    #[test_case(&[100], true; "one full sweep")]
+    #[test_case(&[100; 25], true; "a full package")]
+    #[test_case(&[101], false; "one withdrawal too many")]
+    #[test_case(&[1, 101], false; "one too many in a later sweep")]
+    #[test_case(&[1; 26], false; "one sweep too many")]
+    fn settlement_packages_have_limits(withdrawal_counts: &[u64], is_valid: bool) {
+        let qualified_id = |request_id| QualifiedRequestId {
+            request_id,
+            txid: StacksTxId::from([1; 32]),
+            block_hash: StacksBlockHash::from([1; 32]),
+        };
+        // A package cannot have the same request twice.
+        let request_package = withdrawal_counts
+            .iter()
+            .zip((0..).step_by(1_000))
+            .map(|(count, first_id)| TxRequestIds {
+                deposits: Vec::new(),
+                withdrawals: (first_id..first_id + count).map(qualified_id).collect(),
+            })
+            .collect();
+        let request = BitcoinPreSignRequest {
+            request_package,
+            fee_rate: 1.0,
+            last_fees: None,
+        };
+        let result = request
+            .pre_validation()
+            .and_then(|()| request.settlement_pre_validation());
+        assert_eq!(result.is_ok(), is_valid);
+    }
 
     /// A helper struct to aid in testing of deposit validation.
     #[derive(Debug)]

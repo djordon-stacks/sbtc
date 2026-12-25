@@ -4,7 +4,6 @@ use std::future::Future;
 
 use bitcoin::BlockHash;
 use bitcoin::OutPoint;
-use bitcoin::Transaction;
 use bitcoin::Txid;
 
 use bitcoincore_rpc_json::GetMempoolEntryResult;
@@ -52,18 +51,10 @@ pub trait BitcoinInteract: Sync + Send {
         block_hash: &BlockHash,
     ) -> impl Future<Output = Result<Option<BitcoinBlockHeader>, Error>> + Send;
 
-    /// Get the transaction with `txid` in the block with `block_hash`.
-    /// Returns `None` if the block does not have the transaction.
-    fn get_tx(
-        &self,
-        txid: &Txid,
-        block_hash: &BlockHash,
-    ) -> impl Future<Output = Result<Option<Transaction>, Error>> + Send;
-
     /// Get a transaction from the mempool, or from any block when
     /// bitcoin-core runs with `-txindex`.
     #[cfg(any(test, feature = "testing"))]
-    fn get_tx_with_index(
+    fn get_tx(
         &self,
         txid: &Txid,
     ) -> impl Future<Output = Result<Option<GetTxResponse>, Error>> + Send;

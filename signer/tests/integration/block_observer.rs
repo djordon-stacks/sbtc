@@ -10,6 +10,7 @@ use bitcoin::Address;
 use bitcoin::AddressType;
 use bitcoin::Amount;
 use bitcoin::OutPoint;
+use bitcoin::absolute::LockTime;
 use bitcoin::consensus::encode::serialize_hex;
 use bitcoincore_rpc::RpcApi as _;
 use blockstack_lib::chainstate::nakamoto::NakamotoBlock;
@@ -746,7 +747,7 @@ async fn block_observer_stores_donation_and_sbtc_utxos() {
             fee_rate: 10.0,
             last_fees: None,
             magic_bytes: *b"T3",
-            settlement: None,
+            lock_time: LockTime::ZERO,
         },
         accept_threshold: 4,
         num_signers: 7,
@@ -926,7 +927,7 @@ async fn block_observer_picks_up_chained_unordered_sweeps() {
             // aggregate key.
             last_fees: None,
             magic_bytes: *b"T3",
-            settlement: None,
+            lock_time: LockTime::ZERO,
         },
         accept_threshold: 2,
         num_signers: 3,

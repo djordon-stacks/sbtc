@@ -10,6 +10,7 @@ use bitcoin::OutPoint;
 use bitcoin::ScriptBuf;
 use bitcoin::TapSighash;
 use bitcoin::XOnlyPublicKey;
+use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash as _;
 use bitvec::array::BitArray;
 use blockstack_lib::chainstate::{nakamoto, stacks};
@@ -24,8 +25,6 @@ use p256k1::scalar::Scalar;
 use polynomial::Polynomial;
 use rand::Rng;
 use rand::seq::IteratorRandom as _;
-use sbtc::signer_utxo_keys::EpochKeyAnnouncement;
-use sbtc::signer_utxo_keys::KeyEpoch;
 use secp256k1::ecdsa::RecoverableSignature;
 use stacks_common::address::AddressHashMode;
 use stacks_common::address::C32_ADDRESS_VERSION_TESTNET_MULTISIG;
@@ -437,11 +436,9 @@ impl fake::Dummy<fake::Faker> for BitcoinSignatureResponse {
         let secret_key = secp256k1::SecretKey::new(rng);
         let keypair = secp256k1::Keypair::from_secret_key(secp256k1::SECP256K1, &secret_key);
         let message = secp256k1::Message::from_digest(request.sighash.to_byte_array());
-        let names_key: bool = fake::Faker.fake_with_rng(rng);
         Self {
             sighash: request.sighash,
             signature: secp256k1::SECP256K1.sign_schnorr_no_aux_rand(&message, &keypair),
-            public_key: names_key.then(|| keypair.public_key().into()),
         }
     }
 }
@@ -602,7 +599,7 @@ impl fake::Dummy<&[PublicKey]> for SignerBtcState {
                 },
                 key_set: SignerUtxoKeySet::V1(aggregate_key_x_only),
             },
-            settlement: None,
+            lock_time: LockTime::ZERO,
         }
     }
 }
@@ -857,17 +854,9 @@ impl fake::Dummy<fake::Faker> for BitcoinPreSignAck {
 impl fake::Dummy<fake::Faker> for RotationReadiness {
     fn dummy_with_rng<R: rand::Rng + ?Sized>(config: &fake::Faker, rng: &mut R) -> Self {
         let key_set_id: [u8; 32] = config.fake_with_rng(rng);
-        let has_epoch_key: bool = config.fake_with_rng(rng);
-        let epoch_key = has_epoch_key.then(|| {
-            let network_key = secp256k1::SecretKey::new(rng);
-            let epoch_key = secp256k1::SecretKey::new(rng);
-            let epoch = KeyEpoch::from_height(config.fake_with_rng(rng));
-            EpochKeyAnnouncement::new(&network_key, &epoch_key, epoch)
-        });
         RotationReadiness {
             key_set_id: key_set_id.into(),
             chain_tip_height: config.fake_with_rng(rng),
-            epoch_key,
         }
     }
 }

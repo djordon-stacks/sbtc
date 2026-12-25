@@ -1,6 +1,8 @@
 use blockstack_lib::types::chainstate::StacksAddress;
 use rand::rngs::OsRng;
 
+use sbtc::deposits::CreateDepositRequest;
+use sbtc::deposits::DepositScriptInputs;
 use sbtc::testing::regtest;
 use signer::bitcoin::rpc::BitcoinCoreClient;
 use signer::error::Error;
@@ -17,6 +19,7 @@ use signer::testing::get_rng;
 
 use fake::Fake as _;
 use signer::DEPOSIT_DUST_LIMIT;
+use test_case::test_case;
 
 use crate::setup::SweepAmounts;
 use crate::setup::TestSignerSet;
@@ -363,12 +366,29 @@ async fn complete_deposit_validation_deployer_mismatch() {
     testing::storage::drop_db(db).await;
 }
 
+/// What Emily returns for a deposit that the signer does not have in its
+/// database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmilyRequest {
+    /// The deposit's own request.
+    Valid,
+    /// A request whose scripts have another max fee than the ones that the
+    /// deposit's output commits to.
+    OtherScripts,
+    /// Nothing.
+    Missing,
+}
+
 /// For this test we check that the `CompleteDepositV1::validate` function
-/// returns a deposit validation error with a DepositRequestMissing message
-/// when the signer does not have a record of the deposit request doesn't
-/// match but everything else is okay.
+/// looks up a deposit request in Emily when the signer does not have a
+/// record of it but everything else is okay. The request that Emily
+/// returns must match the deposit's output. Without a request the function
+/// returns a deposit validation error with a RequestMissing message.
+#[test_case(EmilyRequest::Valid; "in emily")]
+#[test_case(EmilyRequest::OtherScripts; "in emily with other scripts")]
+#[test_case(EmilyRequest::Missing; "missing")]
 #[tokio::test]
-async fn complete_deposit_validation_missing_deposit_request() {
+async fn complete_deposit_validation_missing_deposit_request(emily_request: EmilyRequest) {
     // Normal: this generates the blockchain as well as deposit request
     // transactions and a transaction sweeping in the deposited funds.
     let db = testing::storage::new_test_database().await;
@@ -420,12 +440,46 @@ async fn complete_deposit_validation_missing_deposit_request() {
     // Normal: the request is not completed in the smart contract.
     set_deposit_incomplete(&mut ctx).await;
 
-    let validation_result = complete_deposit_tx.validate(&ctx, &req_ctx).await;
-    match validation_result.unwrap_err() {
-        Error::DepositValidation(ref err) => {
-            assert_eq!(err.error, DepositErrorMsg::RequestMissing)
+    let info = &setup.deposit_info;
+    let mut request = CreateDepositRequest {
+        outpoint: info.outpoint,
+        reclaim_script: info.reclaim_script.clone(),
+        deposit_script: info.deposit_script.clone(),
+        recipient: None,
+        max_fee: None,
+    };
+    if emily_request == EmilyRequest::OtherScripts {
+        let mut inputs = DepositScriptInputs::parse(&request.deposit_script).unwrap();
+        inputs.max_fee += 1;
+        request.deposit_script = inputs.deposit_script();
+    }
+    let response = (emily_request != EmilyRequest::Missing).then_some(request);
+    ctx.with_emily_client(|client| {
+        client.expect_get_deposit().once().returning(move |_, _| {
+            let response = response.clone();
+            Box::pin(async move { Ok(response) })
+        });
+    })
+    .await;
+
+    let result = complete_deposit_tx.validate(&ctx, &req_ctx).await;
+    match emily_request {
+        EmilyRequest::Valid => result.unwrap(),
+        EmilyRequest::OtherScripts => {
+            let Err(Error::SbtcLib(error)) = result else {
+                panic!("expected the scripts to be refused, got {result:?}");
+            };
+            assert!(matches!(
+                error,
+                sbtc::error::Error::UtxoScriptPubKeyMismatch(outpoint) if outpoint == info.outpoint
+            ));
         }
-        err => panic!("unexpected error during validation {err}"),
+        EmilyRequest::Missing => {
+            let Err(Error::DepositValidation(error)) = result else {
+                panic!("expected a deposit validation error, got {result:?}");
+            };
+            assert_eq!(error.error, DepositErrorMsg::RequestMissing);
+        }
     }
 
     testing::storage::drop_db(db).await;

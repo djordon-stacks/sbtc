@@ -1,6 +1,5 @@
 //! Signer message definition for network communication
 
-use sbtc::signer_utxo_keys::EpochKeyAnnouncement;
 use secp256k1::ecdsa::RecoverableSignature;
 
 use crate::bitcoin::validation::TxRequestIds;
@@ -231,10 +230,7 @@ impl StacksTransactionSignRequest {
             StacksTx::SmartContract(_) => "smart-contract-deployment",
             StacksTx::StxTransfer(_) => "stx-transfer",
             StacksTx::SettlementContract(_) => "settlement-contract-deployment",
-            StacksTx::ContractCall(ContractCall::SetSignersUtxo(_)) => "set-signers-utxo",
-            StacksTx::ContractCall(ContractCall::UpdateProtocolContract(_)) => {
-                "update-protocol-contract"
-            }
+            StacksTx::ContractCall(ContractCall::ActivateSettlement(_)) => "activate-settlement",
             StacksTx::ContractCall(ContractCall::Settle(_)) => "settle",
             StacksTx::ContractCall(ContractCall::RejectExpiredWithdrawal(_)) => {
                 "reject-expired-withdrawal"
@@ -307,28 +303,18 @@ pub struct BitcoinSignatureResponse {
     pub sighash: model::SigHash,
     /// The signature over `sighash`.
     pub signature: secp256k1::schnorr::Signature,
-    /// The key that signed, when it is not derived from the sender's
-    /// network key. A v3 signers' UTXO is locked to keys derived from
-    /// epoch keys, so signatures for it name their key.
-    pub public_key: Option<PublicKey>,
 }
 
 /// A signer's readiness to rotate to its configured key set.
 ///
 /// Signers broadcast this at each Bitcoin block until the registry matches
-/// their configuration. Once rotations go through `sbtc-settlement`, it
-/// also carries the sender's epoch key for the epoch at the message's
-/// Bitcoin chain tip, and signers broadcast it while the registry does
-/// not hold their configured signers' epoch keys for that epoch.
+/// their configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RotationReadiness {
     /// The configured v2 signer set and threshold identifier.
     pub key_set_id: sbtc::KeySetId,
     /// The height of the enclosing message's Bitcoin chain tip.
     pub chain_tip_height: BitcoinBlockHeight,
-    /// The sender's epoch key and its proof of possession, once rotations
-    /// go through `sbtc-settlement`.
-    pub epoch_key: Option<EpochKeyAnnouncement>,
 }
 
 /// The identifier for a WSTS message.

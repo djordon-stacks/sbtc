@@ -88,7 +88,7 @@ pub struct StacksTransactionSignRequest {
     /// The contract transaction to sign.
     #[prost(
         oneof = "stacks_transaction_sign_request::ContractTx",
-        tags = "5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16"
+        tags = "5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15"
     )]
     pub contract_tx: ::core::option::Option<stacks_transaction_sign_request::ContractTx>,
 }
@@ -118,20 +118,17 @@ pub mod stacks_transaction_sign_request {
         /// A settlement contract deployment
         #[prost(message, tag = "11")]
         SettlementContract(super::SettlementContractDeploy),
-        /// The `set-signers-utxo` contract call of sbtc-settlement
+        /// The `activate` contract call of sbtc-settlement
         #[prost(message, tag = "12")]
-        SetSignersUtxo(super::SetSignersUtxo),
-        /// The `update-protocol-contract-wrapper` contract call
-        #[prost(message, tag = "13")]
-        UpdateProtocolContract(super::UpdateProtocolContract),
+        ActivateSettlement(super::ActivateSettlement),
         /// The `settle` contract call of sbtc-settlement
-        #[prost(message, tag = "14")]
+        #[prost(message, tag = "13")]
         Settle(super::SettleSweep),
         /// The `reject` contract call of sbtc-settlement
-        #[prost(message, tag = "15")]
+        #[prost(message, tag = "14")]
         RejectExpiredWithdrawal(super::RejectExpiredWithdrawal),
         /// The `rotate-keys` contract call of sbtc-settlement
-        #[prost(message, tag = "16")]
+        #[prost(message, tag = "15")]
         SettlementRotateKeys(super::SettlementRotateKeys),
     }
 }
@@ -157,12 +154,29 @@ pub struct SettleSweep {
     /// The sweep, serialized without witness data.
     #[prost(bytes = "vec", tag = "6")]
     pub tx: ::prost::alloc::vec::Vec<u8>,
-    /// The Clarity consensus serialization of the sweep's settlement data.
-    #[prost(bytes = "vec", tag = "7")]
-    pub settlement: ::prost::alloc::vec::Vec<u8>,
+    /// The deposits that the sweep mints, in input order.
+    #[prost(message, repeated, tag = "7")]
+    pub deposits: ::prost::alloc::vec::Vec<SettledDeposit>,
+    /// The IDs of the withdrawal requests that the sweep pays, in output
+    /// order.
+    #[prost(uint64, repeated, tag = "9")]
+    pub withdrawals: ::prost::alloc::vec::Vec<u64>,
     /// The address that deployed sbtc-settlement.
     #[prost(message, optional, tag = "8")]
     pub deployer: ::core::option::Option<super::super::StacksAddress>,
+}
+/// A deposit that a settlement sweep mints.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SettledDeposit {
+    /// The deposit's outpoint, which the sweep spends.
+    #[prost(message, optional, tag = "1")]
+    pub outpoint: ::core::option::Option<super::super::super::bitcoin::OutPoint>,
+    /// The deposit's amount, in sats.
+    #[prost(uint64, tag = "2")]
+    pub amount: u64,
+    /// The principal to mint to.
+    #[prost(message, optional, tag = "3")]
+    pub recipient: ::core::option::Option<super::super::StacksPrincipal>,
 }
 /// The `reject` contract call of sbtc-settlement for an expired withdrawal
 /// request.
@@ -188,13 +202,13 @@ pub struct SettlementContractDeploy {
     #[prost(message, optional, tag = "3")]
     pub deployer: ::core::option::Option<super::super::StacksAddress>,
 }
-/// The `set-signers-utxo` contract call of sbtc-settlement.
+/// The `activate` contract call of sbtc-settlement.
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct SetSignersUtxo {
-    /// The signers' UTXO that the first v3 sweep spends.
+pub struct ActivateSettlement {
+    /// The signers' UTXO that the first settlement sweep spends.
     #[prost(message, optional, tag = "1")]
     pub outpoint: ::core::option::Option<super::super::super::bitcoin::OutPoint>,
-    /// The height of the bitcoin block that confirmed it.
+    /// The height of the bitcoin block that confirmed the UTXO.
     #[prost(uint64, tag = "2")]
     pub height: u64,
     /// The address that deployed sbtc-settlement.
@@ -203,20 +217,16 @@ pub struct SetSignersUtxo {
     /// The amount of the signers' UTXO, in sats.
     #[prost(uint64, tag = "4")]
     pub amount: u64,
-}
-/// The `update-protocol-contract-wrapper` contract call of
-/// sbtc-bootstrap-signers that moves a role to a settlement contract.
-#[derive(Clone, PartialEq, ::prost::Message)]
-pub struct UpdateProtocolContract {
-    /// The role: 0 for governance, 1 for deposit and 2 for withdrawal.
-    #[prost(uint32, tag = "1")]
-    pub role: u32,
-    /// The contract that takes the role.
-    #[prost(message, optional, tag = "2")]
-    pub contract: ::core::option::Option<super::super::StacksPrincipal>,
-    /// The address that deployed the original sBTC contracts.
-    #[prost(message, optional, tag = "3")]
-    pub deployer: ::core::option::Option<super::super::StacksAddress>,
+    /// The hash of the bitcoin block that confirmed the first settlement
+    /// sweep.
+    #[prost(message, optional, tag = "5")]
+    pub sweep_block_hash: ::core::option::Option<
+        super::super::super::bitcoin::BitcoinBlockHash,
+    >,
+    /// The height of the bitcoin block that confirmed the first settlement
+    /// sweep.
+    #[prost(uint64, tag = "6")]
+    pub sweep_block_height: u64,
 }
 /// An STX transfer from a previous signer principal to the current one.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -346,8 +356,8 @@ pub struct RotateKeys {
         super::super::super::bitcoin::BitcoinBlockHash,
     >,
 }
-/// The `rotate-keys` contract call of sbtc-settlement, which rotates the
-/// registry to the signers' epoch keys.
+/// The `rotate-keys` contract call of sbtc-settlement, which replaces
+/// `rotate-keys-wrapper` once sbtc-settlement holds the governance role.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SettlementRotateKeys {
     /// The new signer set.
@@ -608,10 +618,6 @@ pub struct BitcoinSignatureResponse {
     /// The BIP340 signature over the sighash.
     #[prost(message, optional, tag = "2")]
     pub signature: ::core::option::Option<SchnorrSignature>,
-    /// The key that signed, when it is not derived from the sender's network
-    /// key, as for a v3 signers' UTXO, whose keys come from epoch keys.
-    #[prost(message, optional, tag = "3")]
-    pub public_key: ::core::option::Option<super::super::super::crypto::PublicKey>,
 }
 /// A signer's signed readiness to rotate to a key set at the enclosing
 /// Bitcoin tip.
@@ -623,22 +629,6 @@ pub struct RotationReadiness {
     /// The height of the enclosing message's Bitcoin chain tip.
     #[prost(uint64, tag = "2")]
     pub chain_tip_height: u64,
-    /// The following three fields are set together, once rotations go
-    /// through sbtc-settlement, and are absent before then.
-    ///
-    /// The Bitcoin height of the PoX cycle midpoint naming the epoch at the
-    /// enclosing message's Bitcoin chain tip.
-    #[prost(uint64, tag = "3")]
-    pub epoch_height: u64,
-    /// The sender's epoch key for that epoch.
-    #[prost(message, optional, tag = "4")]
-    pub epoch_key: ::core::option::Option<super::super::super::crypto::PublicKey>,
-    /// A signature by the epoch key over the epoch, the sender's network key
-    /// and the epoch key.
-    #[prost(message, optional, tag = "5")]
-    pub proof_of_possession: ::core::option::Option<
-        super::super::super::crypto::EcdsaSignature,
-    >,
 }
 /// This type is a container for all deposits and withdrawals that are part
 /// of a transaction package.

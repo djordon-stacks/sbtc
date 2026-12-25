@@ -12,7 +12,6 @@ pub mod idpack;
 pub mod leb128;
 pub mod settlement;
 pub mod signer_keys;
-pub mod signer_utxo_keys;
 
 pub use signer_keys::KeySetId;
 pub use signer_keys::SignerKeySet;

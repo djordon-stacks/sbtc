@@ -1,17 +1,31 @@
-//! Settlement data: what Stacks should do because of a sweep.
+//! The arguments of `sbtc-settlement`'s `settle` call.
 //!
 //! Each sweep's `OP_RETURN` commits to its settlement data with the SHA-256
 //! of the data's Clarity consensus serialization, which is what Clarity's
 //! `to-consensus-buff?` gives. `sbtc-settlement` checks the commitment and
 //! applies the data.
 //!
+//! [`SettleArgs::from_sweep`] builds the arguments from a confirmed sweep
+//! and data that Bitcoin Core returns for it, so any signer can build them.
+//! The only exception is the recipients of the sweep's deposits: a v2
+//! deposit script holds a hash of its recipient, not the recipient itself.
+//! The commitment check catches a wrong recipient.
+//!
 //! See `contracts/SETTLEMENT.md` for the contract side.
+
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use bitcoin::MerkleBlock;
 use bitcoin::OutPoint;
+use bitcoin::Script;
 use bitcoin::ScriptBuf;
+use bitcoin::Transaction;
 use bitcoin::TxMerkleNode;
+use bitcoin::TxOut;
 use bitcoin::Txid;
+use bitcoin::block::Header;
 use bitcoin::hashes::Hash as _;
 use bitcoin::hashes::HashEngine as _;
 use bitcoin::hashes::sha256;
@@ -19,20 +33,24 @@ use bitcoin::hashes::sha256d;
 use bitcoin::opcodes::all::OP_RETURN;
 use bitcoin::script::Instruction;
 use bitcoin::script::PushBytesBuf;
+use clarity::codec::StacksMessageCodec;
 use clarity::vm::ClarityName;
-use clarity::vm::errors::Error as ClarityError;
+use clarity::vm::types::BuffData;
+use clarity::vm::types::ListData;
+use clarity::vm::types::ListTypeData;
 use clarity::vm::types::PrincipalData;
+use clarity::vm::types::SequenceData;
 use clarity::vm::types::TupleData;
+use clarity::vm::types::TupleTypeSignature;
+use clarity::vm::types::TypeSignature;
 use clarity::vm::types::Value;
 
 use crate::error::Error;
-use crate::signer_utxo_keys::SIGNER_UTXO_PACKAGE_POSITIONS;
+use crate::idpack::Decodable as _;
+use crate::idpack::Segments;
 
 /// The `OP_RETURN` version byte that marks a settlement commitment.
 pub const SETTLEMENT_OP_RETURN_VERSION: u8 = 3;
-
-/// The most sweeps in a package.
-pub const MAX_SETTLEMENT_PACKAGE_COUNT: usize = SIGNER_UTXO_PACKAGE_POSITIONS;
 
 /// The most deposits one sweep can settle. It matches the `deposits` list
 /// size in `sbtc-settlement`.
@@ -42,30 +60,91 @@ pub const MAX_SETTLEMENT_DEPOSITS: usize = 50;
 /// `withdrawals` list size in `sbtc-settlement`.
 pub const MAX_SETTLEMENT_WITHDRAWALS: usize = 100;
 
-/// A role in the sBTC registry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ProtocolRole {
-    /// The contract that governs the protocol.
-    Governance,
-    /// The contract that mints deposits.
-    Deposit,
-    /// The contract that handles withdrawals.
-    Withdrawal,
-}
+/// The largest sweep, serialized without witness data, that `settle`
+/// takes.
+pub const MAX_SETTLE_TX_SIZE: usize = 32768;
 
-impl ProtocolRole {
-    /// The role's byte in the registry.
-    pub fn to_byte(self) -> u8 {
-        match self {
-            Self::Governance => 0x00,
-            Self::Deposit => 0x01,
-            Self::Withdrawal => 0x02,
-        }
-    }
-}
+/// The most merkle branch hashes `settle` takes, enough for blocks of up
+/// to 2^24 transactions.
+pub const MAX_MERKLE_BRANCH_LENGTH: usize = 24;
+
+/// The size of the data in a settlement `OP_RETURN` before the withdrawal
+/// IDs: two magic bytes, the version byte and the commitment.
+pub const SETTLEMENT_OP_RETURN_HEADER_SIZE: usize = 35;
+
+// The field names of the tuples that `settle` takes. The conversion panics
+// if a name is invalid. `clarity_statics_are_valid` evaluates all of them,
+// so they cannot panic in production.
+static TXID: LazyLock<ClarityName> = LazyLock::new(|| ClarityName::from("txid"));
+static VOUT_INDEX: LazyLock<ClarityName> = LazyLock::new(|| ClarityName::from("vout-index"));
+static AMOUNT: LazyLock<ClarityName> = LazyLock::new(|| ClarityName::from("amount"));
+static RECIPIENT: LazyLock<ClarityName> = LazyLock::new(|| ClarityName::from("recipient"));
+static DEPOSITS: LazyLock<ClarityName> = LazyLock::new(|| ClarityName::from("deposits"));
+static WITHDRAWALS: LazyLock<ClarityName> = LazyLock::new(|| ClarityName::from("withdrawals"));
+static TX_INDEX: LazyLock<ClarityName> = LazyLock::new(|| ClarityName::from("tx-index"));
+static TX_COUNT: LazyLock<ClarityName> = LazyLock::new(|| ClarityName::from("tx-count"));
+static HASHES: LazyLock<ClarityName> = LazyLock::new(|| ClarityName::from("hashes"));
+
+/// The type of an element of the `deposits` list.
+///
+/// `TupleTypeSignature::try_from` only fails if the map is empty, the type
+/// is nested more than 32 levels deep, or its values could exceed 1 MiB.
+/// This type is far below those limits, and `clarity_statics_are_valid`
+/// evaluates it, so it cannot panic in production.
+static DEPOSIT_TYPE: LazyLock<TupleTypeSignature> = LazyLock::new(|| {
+    TupleTypeSignature::try_from(BTreeMap::from([
+        (TXID.clone(), TypeSignature::BUFFER_32),
+        (VOUT_INDEX.clone(), TypeSignature::UIntType),
+        (AMOUNT.clone(), TypeSignature::UIntType),
+        (RECIPIENT.clone(), TypeSignature::PrincipalType),
+    ]))
+    .unwrap()
+});
+
+/// The type of the `deposits` list.
+///
+/// `ListTypeData::new_list` has the same depth and size limits as
+/// described in [`DEPOSIT_TYPE`], and the same test evaluates it.
+static DEPOSITS_TYPE: LazyLock<ListTypeData> = LazyLock::new(|| {
+    let deposit_type = TypeSignature::from(DEPOSIT_TYPE.clone());
+    ListTypeData::new_list(deposit_type, MAX_SETTLEMENT_DEPOSITS as u32).unwrap()
+});
+
+/// The type of the `withdrawals` list. It cannot panic in production for
+/// the reasons given in [`DEPOSITS_TYPE`].
+static WITHDRAWALS_TYPE: LazyLock<ListTypeData> = LazyLock::new(|| {
+    ListTypeData::new_list(TypeSignature::UIntType, MAX_SETTLEMENT_WITHDRAWALS as u32).unwrap()
+});
+
+/// The type of the `settlement` argument of `settle`. It cannot panic in
+/// production for the reasons given in [`DEPOSIT_TYPE`].
+static SETTLEMENT_TYPE: LazyLock<TupleTypeSignature> = LazyLock::new(|| {
+    TupleTypeSignature::try_from(BTreeMap::from([
+        (DEPOSITS.clone(), DEPOSITS_TYPE.clone().into()),
+        (WITHDRAWALS.clone(), WITHDRAWALS_TYPE.clone().into()),
+    ]))
+    .unwrap()
+});
+
+/// The type of the merkle branch in the `proof` argument. It cannot panic
+/// in production for the reasons given in [`DEPOSITS_TYPE`].
+static HASHES_TYPE: LazyLock<ListTypeData> = LazyLock::new(|| {
+    ListTypeData::new_list(TypeSignature::BUFFER_32, MAX_MERKLE_BRANCH_LENGTH as u32).unwrap()
+});
+
+/// The type of the `proof` argument of `settle`. It cannot panic in
+/// production for the reasons given in [`DEPOSIT_TYPE`].
+static PROOF_TYPE: LazyLock<TupleTypeSignature> = LazyLock::new(|| {
+    TupleTypeSignature::try_from(BTreeMap::from([
+        (TX_INDEX.clone(), TypeSignature::UIntType),
+        (TX_COUNT.clone(), TypeSignature::UIntType),
+        (HASHES.clone(), HASHES_TYPE.clone().into()),
+    ]))
+    .unwrap()
+});
 
 /// A deposit that a sweep mints.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SettledDeposit {
     /// The deposit's outpoint, which the sweep spends.
     pub outpoint: OutPoint,
@@ -76,221 +155,200 @@ pub struct SettledDeposit {
     pub recipient: PrincipalData,
 }
 
+impl SettledDeposit {
+    /// The deposit as an element of the `deposits` list.
+    fn to_clarity_value(&self) -> Value {
+        let txid = txid_stacks_bytes(&self.outpoint.txid);
+        Value::Tuple(TupleData {
+            type_signature: DEPOSIT_TYPE.clone(),
+            data_map: BTreeMap::from([
+                (TXID.clone(), buff(txid.to_vec())),
+                (VOUT_INDEX.clone(), Value::UInt(self.outpoint.vout.into())),
+                (AMOUNT.clone(), Value::UInt(self.amount.into())),
+                (RECIPIENT.clone(), Value::Principal(self.recipient.clone())),
+            ]),
+        })
+    }
+}
+
 /// Everything Stacks should do because of a sweep.
 ///
 /// Deposits are in the order of the sweep's inputs after input 0, and
 /// withdrawals in the order of its outputs after output 1. The contract
 /// computes each request's fee from the sweep, so the data holds none.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SettlementData {
     /// The deposits the sweep mints.
-    pub deposits: Vec<SettledDeposit>,
+    deposits: Vec<SettledDeposit>,
     /// The IDs of the withdrawal requests the sweep pays.
-    pub withdrawals: Vec<u64>,
-}
-
-fn name(name: &str) -> ClarityName {
-    ClarityName::try_from(name.to_string()).expect("static clarity names are valid")
-}
-
-fn clarity_error(error: ClarityError) -> Error {
-    Error::SettlementClarityValue(Box::new(error))
-}
-
-fn tuple(fields: Vec<(&str, Value)>) -> Result<Value, Error> {
-    let fields = fields
-        .into_iter()
-        .map(|(key, value)| (name(key), value))
-        .collect();
-    TupleData::from_data(fields)
-        .map(Value::Tuple)
-        .map_err(clarity_error)
-}
-
-fn list(items: Vec<Value>) -> Result<Value, Error> {
-    Value::cons_list_unsanitized(items).map_err(clarity_error)
-}
-
-fn buff(bytes: &[u8]) -> Result<Value, Error> {
-    Value::buff_from(bytes.to_vec()).map_err(clarity_error)
-}
-
-/// Return a txid's bytes in the order Stacks uses, which is the reverse
-/// of the order Bitcoin hashes.
-pub fn txid_stacks_bytes(txid: &bitcoin::Txid) -> [u8; 32] {
-    let mut bytes = txid.to_byte_array();
-    bytes.reverse();
-    bytes
+    withdrawals: Vec<u64>,
 }
 
 impl SettlementData {
-    /// Check the limits that the types of `settle`'s `settlement`
-    /// argument impose. A sweep whose data breaks them could never settle.
-    pub fn validate(&self) -> Result<(), Error> {
-        if self.deposits.len() > MAX_SETTLEMENT_DEPOSITS {
-            return Err(Error::TooManySettledDeposits(self.deposits.len()));
+    /// Create settlement data, checking the limits that the types of
+    /// `settle`'s `settlement` argument impose.
+    pub fn new(deposits: Vec<SettledDeposit>, withdrawals: Vec<u64>) -> Result<Self, Error> {
+        if deposits.len() > MAX_SETTLEMENT_DEPOSITS {
+            return Err(Error::TooManySettledDeposits(deposits.len()));
         }
-        if self.withdrawals.len() > MAX_SETTLEMENT_WITHDRAWALS {
-            return Err(Error::TooManySettledWithdrawals(self.withdrawals.len()));
+        if withdrawals.len() > MAX_SETTLEMENT_WITHDRAWALS {
+            return Err(Error::TooManySettledWithdrawals(withdrawals.len()));
         }
-        Ok(())
+        Ok(Self { deposits, withdrawals })
+    }
+
+    /// The deposits the sweep mints, in input order.
+    pub fn deposits(&self) -> &[SettledDeposit] {
+        &self.deposits
+    }
+
+    /// The IDs of the withdrawal requests the sweep pays, in output order.
+    pub fn withdrawals(&self) -> &[u64] {
+        &self.withdrawals
     }
 
     /// The settlement data as the Clarity value that `settle` takes.
-    pub fn to_clarity_value(&self) -> Result<Value, Error> {
-        self.validate()?;
-
+    pub fn to_clarity_value(&self) -> Value {
         let deposits = self
             .deposits
             .iter()
-            .map(|deposit| {
-                tuple(vec![
-                    ("txid", buff(&txid_stacks_bytes(&deposit.outpoint.txid))?),
-                    ("vout-index", Value::UInt(deposit.outpoint.vout.into())),
-                    ("amount", Value::UInt(deposit.amount.into())),
-                    ("recipient", Value::Principal(deposit.recipient.clone())),
-                ])
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
+            .map(SettledDeposit::to_clarity_value)
+            .collect();
         let withdrawals = self
             .withdrawals
             .iter()
             .map(|request_id| Value::UInt((*request_id).into()))
             .collect();
 
-        tuple(vec![
-            ("deposits", list(deposits)?),
-            ("withdrawals", list(withdrawals)?),
-        ])
+        Value::Tuple(TupleData {
+            type_signature: SETTLEMENT_TYPE.clone(),
+            data_map: BTreeMap::from([
+                (DEPOSITS.clone(), list(deposits, &DEPOSITS_TYPE)),
+                (WITHDRAWALS.clone(), list(withdrawals, &WITHDRAWALS_TYPE)),
+            ]),
+        })
     }
 
-    /// Return the data's Clarity consensus serialization, which is the
-    /// `settlement` argument of `settle`.
-    pub fn serialize(&self) -> Result<Vec<u8>, Error> {
-        self.to_clarity_value()?
-            .serialize_to_vec()
-            .map_err(|error| Error::SettlementSerialization(Box::new(error)))
+    /// Return the data's Clarity consensus serialization.
+    pub fn serialize(&self) -> Vec<u8> {
+        // `Value` has a fallible method with the same name.
+        StacksMessageCodec::serialize_to_vec(&self.to_clarity_value())
     }
 
     /// Return the SHA-256 commitment to this settlement data, which a
     /// sweep's `OP_RETURN` carries.
-    pub fn commitment(&self) -> Result<[u8; 32], Error> {
-        let bytes = self.serialize()?;
-        Ok(sha256::Hash::hash(&bytes).to_byte_array())
+    pub fn commitment(&self) -> [u8; 32] {
+        sha256::Hash::hash(&self.serialize()).to_byte_array()
     }
 
     /// The sweep's `OP_RETURN` script: the magic bytes, the version byte,
-    /// the sweep's package position and count, the commitment, and then
-    /// `withdrawal_ids`, the encoded IDs of the withdrawals that the
-    /// sweep pays.
+    /// the commitment, and then `withdrawal_ids`, the encoded IDs of the
+    /// withdrawals that the sweep pays. Fails if `withdrawal_ids` is too
+    /// long for one push.
     pub fn op_return_script(
         &self,
         magic_bytes: [u8; 2],
-        package: PackagePosition,
         withdrawal_ids: &[u8],
     ) -> Result<ScriptBuf, Error> {
         let mut data = Vec::with_capacity(SETTLEMENT_OP_RETURN_HEADER_SIZE + withdrawal_ids.len());
         data.extend_from_slice(&magic_bytes);
         data.push(SETTLEMENT_OP_RETURN_VERSION);
-        data.push(package.position);
-        data.push(package.count);
-        data.extend_from_slice(&self.commitment()?);
+        data.extend_from_slice(&self.commitment());
         data.extend_from_slice(withdrawal_ids);
         let data = PushBytesBuf::try_from(data).map_err(Error::SettlementOpReturnData)?;
         Ok(ScriptBuf::new_op_return(data))
     }
 }
 
-/// The size of the data in a settlement `OP_RETURN` before the withdrawal
-/// IDs: two magic bytes, the version byte, the package position and
-/// count, and the commitment.
-pub const SETTLEMENT_OP_RETURN_HEADER_SIZE: usize = 37;
-
-/// A sweep's position in its package of chained sweeps, and the number of
-/// sweeps in the package.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PackagePosition {
-    /// The sweep's position in its package, starting at 0.
-    position: u8,
-    /// The number of sweeps in the package.
-    count: u8,
+/// Build a Clarity list of the given type. The callers make sure that the
+/// items match it.
+fn list(data: Vec<Value>, list_type: &ListTypeData) -> Value {
+    let type_signature = list_type.clone();
+    Value::Sequence(SequenceData::List(ListData { data, type_signature }))
 }
 
-impl PackagePosition {
-    /// The sweep at `position` of a package of `count` sweeps. Fails
-    /// unless `position < count <= MAX_SETTLEMENT_PACKAGE_COUNT`.
-    pub fn new(position: usize, count: usize) -> Result<Self, Error> {
-        let error = || Error::InvalidPackagePosition { position, count };
-        if position >= count || count > MAX_SETTLEMENT_PACKAGE_COUNT {
-            return Err(error());
+/// Build a Clarity buffer.
+fn buff(data: Vec<u8>) -> Value {
+    Value::Sequence(SequenceData::Buffer(BuffData { data }))
+}
+
+/// Return a txid's bytes in the order Stacks uses, which is the reverse
+/// of the order Bitcoin hashes.
+pub fn txid_stacks_bytes(txid: &Txid) -> [u8; 32] {
+    let mut bytes = txid.to_byte_array();
+    bytes.reverse();
+    bytes
+}
+
+/// The data in a settlement sweep's `OP_RETURN`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettlementOpReturn {
+    /// The commitment to the sweep's settlement data.
+    pub commitment: [u8; 32],
+    /// The IDs of the withdrawal requests the sweep pays.
+    pub withdrawal_ids: Vec<u64>,
+}
+
+impl SettlementOpReturn {
+    /// Read a settlement `OP_RETURN` script, or return `None` if it is not
+    /// one.
+    pub fn parse(script: &Script) -> Option<Self> {
+        let mut instructions = script.instructions();
+        let Some(Ok(Instruction::Op(OP_RETURN))) = instructions.next() else {
+            return None;
+        };
+        let Some(Ok(Instruction::PushBytes(data))) = instructions.next() else {
+            return None;
+        };
+        if instructions.next().is_some() {
+            return None;
+        }
+        let [_, _, SETTLEMENT_OP_RETURN_VERSION, rest @ ..] = data.as_bytes() else {
+            return None;
+        };
+        let (commitment, encoded_ids) = rest.split_first_chunk::<32>()?;
+        let withdrawal_ids = Segments::decode(encoded_ids).ok()?.values().collect();
+        Some(Self {
+            commitment: *commitment,
+            withdrawal_ids,
+        })
+    }
+}
+
+/// The proof that a transaction is in a block, in the form `settle` takes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SettlementProof {
+    /// The header of the block that confirmed the transaction.
+    header: Header,
+    /// The transaction's position in the block.
+    tx_index: u32,
+    /// The number of transactions in the block, which fixes the shape of
+    /// its merkle tree.
+    tx_count: u32,
+    /// The merkle branch from the txid to the header's merkle root, leaf
+    /// to root.
+    hashes: Vec<TxMerkleNode>,
+}
+
+impl SettlementProof {
+    /// Create a proof, checking that its branch fits `settle`.
+    pub fn new(
+        header: Header,
+        tx_index: u32,
+        tx_count: u32,
+        hashes: Vec<TxMerkleNode>,
+    ) -> Result<Self, Error> {
+        if hashes.len() > MAX_MERKLE_BRANCH_LENGTH {
+            return Err(Error::MerkleBranchTooLong(hashes.len()));
         }
         Ok(Self {
-            position: u8::try_from(position).map_err(|_| error())?,
-            count: u8::try_from(count).map_err(|_| error())?,
+            header,
+            tx_index,
+            tx_count,
+            hashes,
         })
     }
 
-    /// The sweep's position in its package, starting at 0.
-    pub fn position(&self) -> u8 {
-        self.position
-    }
-
-    /// The number of sweeps in the package.
-    pub fn count(&self) -> u8 {
-        self.count
-    }
-}
-
-/// Read the package position and the commitment from a settlement
-/// `OP_RETURN` script.
-pub fn parse_op_return(script: &bitcoin::Script) -> Option<(PackagePosition, [u8; 32])> {
-    let mut instructions = script.instructions();
-    let Some(Ok(Instruction::Op(OP_RETURN))) = instructions.next() else {
-        return None;
-    };
-    let Some(Ok(Instruction::PushBytes(data))) = instructions.next() else {
-        return None;
-    };
-    if instructions.next().is_some() {
-        return None;
-    }
-    let [
-        _,
-        _,
-        SETTLEMENT_OP_RETURN_VERSION,
-        position,
-        count,
-        rest @ ..,
-    ] = data.as_bytes()
-    else {
-        return None;
-    };
-    let package = PackagePosition::new(usize::from(*position), usize::from(*count)).ok()?;
-    let commitment = rest.get(..32)?.try_into().ok()?;
-    Some((package, commitment))
-}
-
-/// The inclusion proof of a transaction, in the form `settle` takes.
-#[derive(Debug, Clone, Hash, PartialEq, Eq)]
-pub struct SettlementProof {
-    /// The 80-byte header of the block that confirmed the transaction.
-    pub header: [u8; 80],
-    /// The transaction's position in the block.
-    pub tx_index: u32,
-    /// The number of transactions in the block, which fixes the shape of
-    /// its merkle tree.
-    pub tx_count: u32,
-    /// The merkle branch from the txid to the header's merkle root, leaf
-    /// to root, each hash in the byte order Bitcoin hashes it.
-    pub hashes: Vec<[u8; 32]>,
-}
-
-/// The most merkle branch hashes `settle` takes, enough for blocks of up
-/// to 2^24 transactions.
-pub const MAX_MERKLE_BRANCH_LENGTH: usize = 24;
-
-impl SettlementProof {
     /// Build the proof of `txid` from a `gettxoutproof` response.
     ///
     /// Bitcoin Core returns a [`MerkleBlock`] that matches only `txid`, so
@@ -324,43 +382,228 @@ impl SettlementProof {
         let hashes = walk
             .branch
             .into_iter()
+            .map(|hash| hash.map(TxMerkleNode::from_byte_array))
             .collect::<Option<Vec<_>>>()
             .ok_or(Error::InvalidMerkleProof(*txid))?;
-        if hashes.len() > MAX_MERKLE_BRANCH_LENGTH {
-            return Err(Error::InvalidMerkleProof(*txid));
-        }
 
-        let proof = Self {
-            header: bitcoin::consensus::serialize(&merkle_block.header)
-                .try_into()
-                .map_err(|_| Error::InvalidMerkleProof(*txid))?,
-            tx_index,
-            tx_count: num_transactions,
-            hashes,
-        };
-        let root = proof.merkle_root(txid);
-        if root != merkle_block.header.merkle_root.to_byte_array() {
+        let proof = Self::new(merkle_block.header, tx_index, num_transactions, hashes)?;
+        if !proof.proves(txid) {
             return Err(Error::InvalidMerkleProof(*txid));
         }
         Ok(proof)
     }
 
+    /// The header of the block that confirmed the transaction.
+    pub fn header(&self) -> &Header {
+        &self.header
+    }
+
+    /// The transaction's position in the block.
+    pub fn tx_index(&self) -> u32 {
+        self.tx_index
+    }
+
+    /// The number of transactions in the block.
+    pub fn tx_count(&self) -> u32 {
+        self.tx_count
+    }
+
+    /// The merkle branch from the txid to the header's merkle root.
+    pub fn hashes(&self) -> &[TxMerkleNode] {
+        &self.hashes
+    }
+
     /// Compute the merkle root that this proof gives for `txid`, the way
     /// Clarity's `verify-merkle-proof` does.
-    pub fn merkle_root(&self, txid: &Txid) -> [u8; 32] {
+    pub fn merkle_root(&self, txid: &Txid) -> TxMerkleNode {
         let mut node = txid.to_byte_array();
         for (level, sibling) in self.hashes.iter().enumerate() {
             let mut engine = sha256d::Hash::engine();
             if (self.tx_index >> level) & 1 == 0 {
                 engine.input(&node);
-                engine.input(sibling);
+                engine.input(sibling.as_byte_array());
             } else {
-                engine.input(sibling);
+                engine.input(sibling.as_byte_array());
                 engine.input(&node);
             }
             node = sha256d::Hash::from_engine(engine).to_byte_array();
         }
-        node
+        TxMerkleNode::from_byte_array(node)
+    }
+
+    /// Return whether this proof gives the header's merkle root for
+    /// `txid`.
+    pub fn proves(&self, txid: &Txid) -> bool {
+        self.merkle_root(txid) == self.header.merkle_root
+    }
+
+    /// The proof as the Clarity tuple that `settle` takes, without the
+    /// header.
+    fn to_clarity_value(&self) -> Value {
+        let hashes = self
+            .hashes
+            .iter()
+            .map(|hash| buff(hash.to_byte_array().to_vec()))
+            .collect();
+
+        Value::Tuple(TupleData {
+            type_signature: PROOF_TYPE.clone(),
+            data_map: BTreeMap::from([
+                (TX_INDEX.clone(), Value::UInt(self.tx_index.into())),
+                (TX_COUNT.clone(), Value::UInt(self.tx_count.into())),
+                (HASHES.clone(), list(hashes, &HASHES_TYPE)),
+            ]),
+        })
+    }
+}
+
+/// The arguments of `settle` for one sweep.
+///
+/// The fields are private so that the constructors can check that they
+/// make valid `settle` arguments, and [`SettleArgs::to_clarity_values`]
+/// cannot fail.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SettleArgs {
+    /// The proof that the sweep is in its block, with the block header.
+    proof: SettlementProof,
+    /// The height of the block.
+    height: u64,
+    /// The sweep, without witness data.
+    sweep: Transaction,
+    /// The sweep's settlement data.
+    settlement: SettlementData,
+}
+
+impl SettleArgs {
+    /// Create the arguments, checking that the proof proves that the
+    /// sweep is in the header's block, that the sweep fits `settle`, and
+    /// that the settlement data matches the commitment in the sweep's
+    /// `OP_RETURN`. The sweep's witness data is dropped.
+    pub fn new(
+        proof: SettlementProof,
+        height: u64,
+        mut sweep: Transaction,
+        settlement: SettlementData,
+    ) -> Result<Self, Error> {
+        for input in sweep.input.iter_mut() {
+            input.witness.clear();
+        }
+        let txid = sweep.compute_txid();
+        if !proof.proves(&txid) {
+            return Err(Error::InvalidMerkleProof(txid));
+        }
+        let size = bitcoin::consensus::serialize(&sweep).len();
+        if size > MAX_SETTLE_TX_SIZE {
+            return Err(Error::SweepTooLarge { txid, size });
+        }
+        let op_return = sweep
+            .output
+            .get(1)
+            .and_then(|output| SettlementOpReturn::parse(&output.script_pubkey))
+            .ok_or(Error::NotSettlementSweep(txid))?;
+        if op_return.commitment != settlement.commitment() {
+            return Err(Error::SettlementCommitmentMismatch(txid));
+        }
+        Ok(Self {
+            proof,
+            height,
+            sweep,
+            settlement,
+        })
+    }
+
+    /// Build the arguments from a sweep confirmed at `height`.
+    ///
+    /// `prevouts` are the outputs that the sweep's inputs spend, in input
+    /// order, and `merkle_block` is Bitcoin Core's `gettxoutproof` for the
+    /// sweep. Deposits take their amounts from `prevouts` and their
+    /// recipients from `recipients`. The withdrawals are the IDs in the
+    /// sweep's `OP_RETURN`.
+    pub fn from_sweep(
+        sweep: &Transaction,
+        prevouts: &[TxOut],
+        recipients: &HashMap<OutPoint, PrincipalData>,
+        merkle_block: &MerkleBlock,
+        height: u64,
+    ) -> Result<Self, Error> {
+        let txid = sweep.compute_txid();
+        if prevouts.len() != sweep.input.len() {
+            return Err(Error::SweepPrevoutCount(txid));
+        }
+        let op_return = sweep
+            .output
+            .get(1)
+            .and_then(|output| SettlementOpReturn::parse(&output.script_pubkey))
+            .ok_or(Error::NotSettlementSweep(txid))?;
+
+        let deposits = sweep
+            .input
+            .iter()
+            .zip(prevouts)
+            .skip(1)
+            .map(|(input, prevout)| {
+                let outpoint = input.previous_output;
+                let recipient = recipients
+                    .get(&outpoint)
+                    .ok_or(Error::MissingDepositRecipient(outpoint))?;
+                Ok(SettledDeposit {
+                    outpoint,
+                    amount: prevout.value.to_sat(),
+                    recipient: recipient.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+
+        let settlement = SettlementData::new(deposits, op_return.withdrawal_ids)?;
+        let proof = SettlementProof::from_merkle_block(merkle_block, &txid)?;
+        Self::new(proof, height, sweep.clone(), settlement)
+    }
+
+    /// The sweep's txid.
+    pub fn txid(&self) -> Txid {
+        self.sweep.compute_txid()
+    }
+
+    /// The signers' UTXO that the sweep spends.
+    pub fn signers_input(&self) -> OutPoint {
+        self.sweep
+            .input
+            .first()
+            .map(|input| input.previous_output)
+            .unwrap_or_else(OutPoint::null)
+    }
+
+    /// The proof that the sweep is in its block.
+    pub fn proof(&self) -> &SettlementProof {
+        &self.proof
+    }
+
+    /// The height of the block that confirmed the sweep.
+    pub fn height(&self) -> u64 {
+        self.height
+    }
+
+    /// The sweep, without witness data.
+    pub fn sweep(&self) -> &Transaction {
+        &self.sweep
+    }
+
+    /// The sweep's settlement data.
+    pub fn settlement(&self) -> &SettlementData {
+        &self.settlement
+    }
+
+    /// The arguments as the Clarity values that `settle` takes, in order.
+    pub fn to_clarity_values(&self) -> Vec<Value> {
+        let header = bitcoin::consensus::serialize(&self.proof.header);
+        let sweep = bitcoin::consensus::serialize(&self.sweep);
+        vec![
+            buff(header),
+            Value::UInt(self.height.into()),
+            buff(sweep),
+            self.proof.to_clarity_value(),
+            self.settlement.to_clarity_value(),
+        ]
     }
 }
 
@@ -444,34 +687,31 @@ impl BranchWalk<'_> {
 
 #[cfg(test)]
 mod tests {
-    use bitcoin::Txid;
+    use bitcoin::Amount;
+    use bitcoin::Block;
+    use bitcoin::BlockHash;
+    use bitcoin::CompactTarget;
+    use bitcoin::TxIn;
+    use bitcoin::Witness;
+    use bitcoin::absolute::LockTime;
+    use bitcoin::block::Version;
+    use bitcoin::transaction;
     use clarity::vm::types::StandardPrincipalData;
+
+    use crate::idpack::BitmapSegmenter;
+    use crate::idpack::Encodable as _;
+    use crate::idpack::Segmenter as _;
 
     use super::*;
 
-    use bitcoin::Block;
-    use bitcoin::Transaction;
-    use bitcoin::block::Header;
-    use bitcoin::block::Version;
-    use bitcoin::transaction;
-    use test_case::test_case;
-
-    fn block(num_transactions: u32) -> Block {
-        let txdata: Vec<Transaction> = (0..num_transactions)
-            .map(|n| Transaction {
-                version: transaction::Version::TWO,
-                lock_time: bitcoin::absolute::LockTime::from_consensus(n),
-                input: Vec::new(),
-                output: Vec::new(),
-            })
-            .collect();
+    fn block(txdata: Vec<Transaction>) -> Block {
         let mut block = Block {
             header: Header {
                 version: Version::TWO,
-                prev_blockhash: bitcoin::BlockHash::all_zeros(),
+                prev_blockhash: BlockHash::all_zeros(),
                 merkle_root: TxMerkleNode::all_zeros(),
                 time: 0,
-                bits: bitcoin::CompactTarget::from_consensus(0),
+                bits: CompactTarget::from_consensus(0),
                 nonce: 0,
             },
             txdata,
@@ -480,35 +720,39 @@ mod tests {
         block
     }
 
+    fn filler(num_transactions: u32) -> Vec<Transaction> {
+        (0..num_transactions)
+            .map(|n| Transaction {
+                version: transaction::Version::TWO,
+                lock_time: LockTime::from_consensus(n),
+                input: Vec::new(),
+                output: Vec::new(),
+            })
+            .collect()
+    }
+
     /// The proof read from a `gettxoutproof`-style merkle block gives the
     /// header's root for every transaction of blocks of many sizes,
     /// including the odd widths where Bitcoin duplicates a node.
     #[test]
     fn merkle_branch_from_merkle_block() {
         for num_transactions in [1, 2, 3, 4, 5, 7, 8, 9, 13, 16, 17, 100] {
-            let block = block(num_transactions);
-            for tx in &block.txdata {
+            let block = block(filler(num_transactions));
+            for (index, tx) in block.txdata.iter().enumerate() {
                 let txid = tx.compute_txid();
                 let merkle_block = MerkleBlock::from_block_with_predicate(&block, |t| t == &txid);
                 let proof = SettlementProof::from_merkle_block(&merkle_block, &txid).unwrap();
 
-                let index = block.txdata.iter().position(|t| t == tx).unwrap();
-                assert_eq!(proof.tx_index as usize, index);
-                assert_eq!(
-                    proof.merkle_root(&txid),
-                    block.header.merkle_root.to_byte_array()
-                );
-                assert_eq!(
-                    proof.header.to_vec(),
-                    bitcoin::consensus::serialize(&block.header)
-                );
+                assert_eq!(proof.tx_index() as usize, index);
+                assert_eq!(proof.merkle_root(&txid), block.header.merkle_root);
+                assert_eq!(proof.header(), &block.header);
             }
         }
     }
 
     #[test]
     fn merkle_branch_rejects_other_txids() {
-        let block = block(6);
+        let block = block(filler(6));
         let txid = block.txdata[2].compute_txid();
         let merkle_block = MerkleBlock::from_block_with_predicate(&block, |t| t == &txid);
         let other = block.txdata[3].compute_txid();
@@ -518,103 +762,139 @@ mod tests {
         ));
     }
 
-    fn settlement() -> SettlementData {
-        SettlementData {
-            deposits: vec![SettledDeposit {
-                outpoint: OutPoint::new(Txid::from_byte_array([1; 32]), 2),
-                amount: 100_000,
-                recipient: PrincipalData::Standard(StandardPrincipalData::transient()),
-            }],
-            withdrawals: vec![5],
+    #[test]
+    fn merkle_branch_length_is_bounded() {
+        let header = block(filler(1)).header;
+        let hashes = vec![TxMerkleNode::all_zeros(); MAX_MERKLE_BRANCH_LENGTH + 1];
+        assert!(matches!(
+            SettlementProof::new(header, 0, 1, hashes),
+            Err(Error::MerkleBranchTooLong(length)) if length == MAX_MERKLE_BRANCH_LENGTH + 1
+        ));
+    }
+
+    /// Evaluate every static that could panic, and check that the values
+    /// we build have the types we give them. Deserializing with an expected
+    /// type fails if a field or an element does not match it, or if a list
+    /// is too long.
+    #[test]
+    fn clarity_statics_are_valid() {
+        let assert_has_type = |value: Value, expected: TypeSignature| {
+            let bytes = StacksMessageCodec::serialize_to_vec(&value);
+            let parsed = Value::try_deserialize_bytes(&bytes, &expected, false).unwrap();
+            assert_eq!(parsed, value);
+            assert_eq!(TypeSignature::type_of(&value).unwrap(), expected);
+        };
+
+        let deposit = settlement().deposits()[0].clone();
+        for (deposits, withdrawals) in [
+            (0, 0),
+            (1, 1),
+            (MAX_SETTLEMENT_DEPOSITS, MAX_SETTLEMENT_WITHDRAWALS),
+        ] {
+            let deposits = vec![deposit.clone(); deposits];
+            let data = SettlementData::new(deposits, vec![u64::MAX; withdrawals]).unwrap();
+            assert_has_type(data.to_clarity_value(), SETTLEMENT_TYPE.clone().into());
         }
+
+        let header = block(filler(1)).header;
+        for length in [0, 1, MAX_MERKLE_BRANCH_LENGTH] {
+            let hashes = vec![TxMerkleNode::all_zeros(); length];
+            let proof = SettlementProof::new(header, 0, 1, hashes).unwrap();
+            assert_has_type(proof.to_clarity_value(), PROOF_TYPE.clone().into());
+        }
+    }
+
+    fn recipient() -> PrincipalData {
+        PrincipalData::Standard(StandardPrincipalData::transient())
+    }
+
+    fn settlement() -> SettlementData {
+        let deposit = SettledDeposit {
+            outpoint: OutPoint::new(Txid::from_byte_array([1; 32]), 2),
+            amount: 100_000,
+            recipient: recipient(),
+        };
+        SettlementData::new(vec![deposit], vec![5]).unwrap()
     }
 
     /// A settlement that uses every field, shared with
     /// `contracts/tests/sbtc-settlement.test.ts` so that both sides agree
     /// on its serialization and commitment.
-    fn cross_check_settlement() -> SettlementData {
-        let address = "ST1PQHQKV0RJXZFY1DGX8MNSNYVE3VGZJSRTPGZGM";
-        SettlementData {
-            deposits: vec![SettledDeposit {
-                outpoint: OutPoint::new(Txid::from_byte_array([1; 32]), 2),
-                amount: 100_000,
-                recipient: PrincipalData::parse(address).unwrap(),
-            }],
-            withdrawals: vec![5, 6],
-        }
-    }
-
     #[test]
     fn cross_check_serialization() {
-        let data = cross_check_settlement();
-        let serialized = hex::encode(data.serialize().unwrap());
-        let commitment = hex::encode(data.commitment().unwrap());
-        println!("serialized: {serialized}");
-        println!("commitment: {commitment}");
-        assert_eq!(commitment, CROSS_CHECK_COMMITMENT);
+        let address = "ST1PQHQKV0RJXZFY1DGX8MNSNYVE3VGZJSRTPGZGM";
+        let deposit = SettledDeposit {
+            outpoint: OutPoint::new(Txid::from_byte_array([1; 32]), 2),
+            amount: 100_000,
+            recipient: PrincipalData::parse(address).unwrap(),
+        };
+        let data = SettlementData::new(vec![deposit], vec![5, 6]).unwrap();
+        println!("serialized: {}", hex::encode(data.serialize()));
+        assert_eq!(hex::encode(data.commitment()), CROSS_CHECK_COMMITMENT);
     }
 
     const CROSS_CHECK_COMMITMENT: &str =
         "5ddcdfa750ca5af1efbedcfb1c37edf663800eb2b6d1480cf95894002e4fcb8f";
 
     #[test]
-    fn op_return_round_trips_the_package_and_commitment() {
+    fn op_return_round_trips_the_commitment() {
         let data = settlement();
-        let package = PackagePosition::new(3, 25).unwrap();
-        let expected = Some((package, data.commitment().unwrap()));
+        let ids = BitmapSegmenter.package(&[5]).unwrap().encode();
 
-        let script = data.op_return_script(*b"SB", package, &[]).unwrap();
+        let script = data.op_return_script(*b"SB", &ids).unwrap();
+        let expected = SettlementOpReturn {
+            commitment: data.commitment(),
+            withdrawal_ids: vec![5],
+        };
+        assert_eq!(SettlementOpReturn::parse(&script), Some(expected));
+
+        // Without withdrawals there are no IDs after the commitment.
+        let script = data.op_return_script(*b"SB", &[]).unwrap();
         assert_eq!(script.len(), 2 + SETTLEMENT_OP_RETURN_HEADER_SIZE);
-        assert_eq!(script.as_bytes()[5..7], [3, 25]);
-        assert_eq!(parse_op_return(&script), expected);
-
-        // With more than 75 bytes of data the push is an OP_PUSHDATA1.
-        let script = data.op_return_script(*b"SB", package, &[7; 43]).unwrap();
-        assert_eq!(script.as_bytes()[..3], [0x6a, 0x4c, 80]);
-        assert_eq!(parse_op_return(&script), expected);
-    }
-
-    #[test_case(0, 1, true; "a package of one")]
-    #[test_case(24, 25, true; "the last of the largest package")]
-    #[test_case(0, 0, false; "an empty package")]
-    #[test_case(1, 1, false; "past the end")]
-    #[test_case(0, 26, false; "too many sweeps")]
-    fn package_positions(position: usize, count: usize, valid: bool) {
-        assert_eq!(PackagePosition::new(position, count).is_ok(), valid);
+        let parsed = SettlementOpReturn::parse(&script).unwrap();
+        assert!(parsed.withdrawal_ids.is_empty());
     }
 
     /// Changing any field changes the commitment.
     #[test]
     fn commitment_binds_every_field() {
-        let base = settlement().commitment().unwrap();
-
-        let mut data = settlement();
-        data.withdrawals[0] += 1;
-        assert_ne!(data.commitment().unwrap(), base);
-
-        let mut data = settlement();
-        data.deposits[0].amount += 1;
-        assert_ne!(data.commitment().unwrap(), base);
-
-        let mut data = settlement();
-        data.deposits[0].outpoint.vout += 1;
-        assert_ne!(data.commitment().unwrap(), base);
-
-        let mut data = settlement();
-        data.deposits[0].recipient =
-            PrincipalData::parse("ST1PQHQKV0RJXZFY1DGX8MNSNYVE3VGZJSRTPGZGM").unwrap();
-        assert_ne!(data.commitment().unwrap(), base);
+        let base = settlement().commitment();
+        let deposit = settlement().deposits()[0].clone();
+        let changed = [
+            SettlementData::new(vec![deposit.clone()], vec![6]),
+            SettlementData::new(
+                vec![SettledDeposit {
+                    amount: deposit.amount + 1,
+                    ..deposit.clone()
+                }],
+                vec![5],
+            ),
+            SettlementData::new(
+                vec![SettledDeposit {
+                    outpoint: OutPoint { vout: 3, ..deposit.outpoint },
+                    ..deposit.clone()
+                }],
+                vec![5],
+            ),
+            SettlementData::new(
+                vec![SettledDeposit {
+                    recipient: PrincipalData::parse("ST1PQHQKV0RJXZFY1DGX8MNSNYVE3VGZJSRTPGZGM")
+                        .unwrap(),
+                    ..deposit
+                }],
+                vec![5],
+            ),
+        ];
+        for data in changed {
+            assert_ne!(data.unwrap().commitment(), base);
+        }
     }
 
     /// The Clarity tuple serializes its fields in name order, as
     /// `to-consensus-buff?` does.
     #[test]
     fn serialization_starts_with_the_tuple_header() {
-        let bytes = settlement()
-            .to_clarity_value()
-            .unwrap()
-            .serialize_to_vec()
-            .unwrap();
+        let bytes = settlement().serialize();
         // 0x0c is the tuple type prefix, followed by a 4-byte field count.
         assert_eq!(&bytes[..5], &[0x0c, 0, 0, 0, 2]);
         // The first field in name order is "deposits".
@@ -623,11 +903,109 @@ mod tests {
 
     #[test]
     fn limits_are_enforced() {
-        let mut data = settlement();
-        data.withdrawals = vec![1; MAX_SETTLEMENT_WITHDRAWALS + 1];
+        let withdrawals = vec![1; MAX_SETTLEMENT_WITHDRAWALS + 1];
         assert!(matches!(
-            data.commitment(),
+            SettlementData::new(Vec::new(), withdrawals),
             Err(Error::TooManySettledWithdrawals(count)) if count == MAX_SETTLEMENT_WITHDRAWALS + 1
+        ));
+    }
+
+    /// A sweep with one deposit and one withdrawal, committing to
+    /// `settlement`, and the outputs its inputs spend.
+    fn sweep(settlement: &SettlementData) -> (Transaction, Vec<TxOut>) {
+        let deposit = &settlement.deposits()[0];
+        let input = |outpoint| TxIn {
+            previous_output: outpoint,
+            witness: Witness::from_slice(&[[7; 64]]),
+            ..Default::default()
+        };
+        let output = |sats| TxOut {
+            value: Amount::from_sat(sats),
+            script_pubkey: ScriptBuf::new(),
+        };
+        let ids = BitmapSegmenter
+            .package(settlement.withdrawals())
+            .unwrap()
+            .encode();
+        let op_return = TxOut {
+            value: Amount::ZERO,
+            script_pubkey: settlement.op_return_script(*b"SB", &ids).unwrap(),
+        };
+        let sweep = Transaction {
+            version: transaction::Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![
+                input(OutPoint::new(Txid::from_byte_array([9; 32]), 0)),
+                input(deposit.outpoint),
+            ],
+            output: vec![output(1_000_000), op_return, output(40_000)],
+        };
+        let prevouts = vec![output(950_000), output(deposit.amount)];
+        (sweep, prevouts)
+    }
+
+    /// The arguments built from a confirmed sweep take the deposit amounts
+    /// from the spent outputs and the withdrawal IDs from the
+    /// `OP_RETURN`, and drop the witness data.
+    #[test]
+    fn settle_args_from_a_sweep() {
+        let expected = settlement();
+        let (tx, prevouts) = sweep(&expected);
+        let txid = tx.compute_txid();
+        let mut txdata = filler(4);
+        txdata.insert(2, tx.clone());
+        let block = block(txdata);
+        let merkle_block = MerkleBlock::from_block_with_predicate(&block, |t| t == &txid);
+        let deposit = &expected.deposits()[0];
+        let recipients = HashMap::from([(deposit.outpoint, deposit.recipient.clone())]);
+
+        let args = SettleArgs::from_sweep(&tx, &prevouts, &recipients, &merkle_block, 7).unwrap();
+        assert_eq!(args.settlement(), &expected);
+        assert_eq!(args.txid(), txid);
+        assert_eq!(args.signers_input(), tx.input[0].previous_output);
+        assert_eq!(args.proof().tx_index(), 2);
+        assert!(
+            args.sweep()
+                .input
+                .iter()
+                .all(|input| input.witness.is_empty())
+        );
+        assert_eq!(args.to_clarity_values().len(), 5);
+
+        // The recipients are not on chain, so the caller supplies them.
+        let missing = SettleArgs::from_sweep(&tx, &prevouts, &HashMap::new(), &merkle_block, 7);
+        assert!(matches!(
+            missing,
+            Err(Error::MissingDepositRecipient(outpoint)) if outpoint == deposit.outpoint
+        ));
+
+        // A wrong amount does not match the commitment.
+        let mut wrong = prevouts.clone();
+        wrong[1].value += Amount::from_sat(1);
+        let mismatch = SettleArgs::from_sweep(&tx, &wrong, &recipients, &merkle_block, 7);
+        assert!(matches!(
+            mismatch,
+            Err(Error::SettlementCommitmentMismatch(id)) if id == txid
+        ));
+    }
+
+    /// The arguments from their parts must match the sweep's commitment.
+    #[test]
+    fn settle_args_check_the_commitment() {
+        let expected = settlement();
+        let (tx, _) = sweep(&expected);
+        let txid = tx.compute_txid();
+        let block = block(vec![tx.clone()]);
+        let merkle_block = MerkleBlock::from_block_with_predicate(&block, |t| t == &txid);
+        let proof = SettlementProof::from_merkle_block(&merkle_block, &txid).unwrap();
+
+        let args = SettleArgs::new(proof.clone(), 7, tx.clone(), expected).unwrap();
+        assert_eq!(args.height(), 7);
+
+        let other = SettlementData::new(Vec::new(), vec![5]).unwrap();
+        assert!(matches!(
+            SettleArgs::new(proof, 7, tx, other),
+            Err(Error::SettlementCommitmentMismatch(id)) if id == txid
         ));
     }
 }

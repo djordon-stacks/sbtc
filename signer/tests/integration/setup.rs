@@ -7,6 +7,7 @@ use std::time::Duration;
 use bitcoin::AddressType;
 use bitcoin::Amount;
 use bitcoin::OutPoint;
+use bitcoin::absolute::LockTime;
 use bitcoincore_rpc::Client;
 use bitcoincore_rpc::RpcApi as _;
 use blockstack_lib::types::chainstate::StacksAddress;
@@ -222,7 +223,7 @@ impl TestSweepSetup {
                 last_fees: None,
                 op_return_version: OpReturnVersion::V1,
                 magic_bytes: *b"T3",
-                settlement: None,
+                lock_time: LockTime::ZERO,
             },
             accept_threshold: 4,
             num_signers: 7,
@@ -956,7 +957,7 @@ impl TestSweepSetup2 {
                 last_fees,
                 op_return_version: self.op_return_version,
                 magic_bytes: *b"T3",
-                settlement: None,
+                lock_time: LockTime::ZERO,
             },
             accept_threshold: 4,
             num_signers: 7,

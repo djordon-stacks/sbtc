@@ -22,7 +22,6 @@ use crate::context::SbtcLimits;
 use crate::keys::PrivateKey;
 use crate::stacks::api::GetNodeInfoResponse;
 use crate::stacks::api::GetTenureInfoResponse;
-use crate::stacks::api::PoxResponse;
 use crate::stacks::api::SignerSetInfo;
 use crate::stacks::api::StacksEpochStatus;
 use crate::stacks::api::TenureBlockHeaders;
@@ -361,16 +360,8 @@ impl BitcoinInteract for WrappedMockBitcoinInteract {
         self.inner.lock().await.get_block_header(block_hash).await
     }
 
-    async fn get_tx(
-        &self,
-        txid: &Txid,
-        block_hash: &bitcoin::BlockHash,
-    ) -> Result<Option<bitcoin::Transaction>, Error> {
-        self.inner.lock().await.get_tx(txid, block_hash).await
-    }
-
-    async fn get_tx_with_index(&self, txid: &Txid) -> Result<Option<GetTxResponse>, Error> {
-        self.inner.lock().await.get_tx_with_index(txid).await
+    async fn get_tx(&self, txid: &Txid) -> Result<Option<GetTxResponse>, Error> {
+        self.inner.lock().await.get_tx(txid).await
     }
 
     async fn get_tx_out_proof(
@@ -556,10 +547,6 @@ impl StacksInteract for WrappedMockStacksInteract {
             .await
     }
 
-    async fn get_pox_info(&self) -> Result<PoxResponse, Error> {
-        self.inner.lock().await.get_pox_info().await
-    }
-
     async fn get_epoch_status(&self) -> Result<StacksEpochStatus, Error> {
         self.inner.lock().await.get_epoch_status().await
     }
@@ -598,7 +585,7 @@ impl StacksInteract for WrappedMockStacksInteract {
     async fn get_settlement_expiry_height(
         &self,
         deployer: &StacksAddress,
-    ) -> Result<Option<crate::storage::model::BitcoinBlockHeight>, Error> {
+    ) -> Result<crate::storage::model::BitcoinBlockHeight, Error> {
         self.inner
             .lock()
             .await
@@ -614,22 +601,6 @@ impl StacksInteract for WrappedMockStacksInteract {
             .lock()
             .await
             .get_first_screened_request(deployer)
-            .await
-    }
-
-    async fn get_key_set_count(&self, deployer: &StacksAddress) -> Result<u64, Error> {
-        self.inner.lock().await.get_key_set_count(deployer).await
-    }
-
-    async fn get_active_protocol(
-        &self,
-        deployer: &StacksAddress,
-        role: sbtc::settlement::ProtocolRole,
-    ) -> Result<Option<clarity::vm::types::PrincipalData>, Error> {
-        self.inner
-            .lock()
-            .await
-            .get_active_protocol(deployer, role)
             .await
     }
 }

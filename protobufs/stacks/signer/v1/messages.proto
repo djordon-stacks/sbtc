@@ -11,7 +11,6 @@ import "stacks/signer/v1/requests.proto";
 
 // Messages exchanged between signers
 message SignerMessage {
-  reserved 15; // Old per-sweep signer key announcement.
   reserved 6, 7, 9;
   /// The bitcoin chain tip defining the signers view of the blockchain at the time the message was created
   bitcoin.BitcoinBlockHash bitcoin_chain_tip = 1;
@@ -93,7 +92,6 @@ message Signed {
 
 // Information about a new Bitcoin block sign request
 message BitcoinPreSignRequest {
-  reserved 4; // Old per-sweep signer key announcements.
   // The set of sBTC request identifiers. This contains each of the
   // requests for the entire transaction package. Each element in the
   // vector corresponds to the requests that will be included in a
@@ -129,9 +127,6 @@ message BitcoinSignatureResponse {
   crypto.Uint256 sighash = 1;
   // The BIP340 signature over the sighash.
   SchnorrSignature signature = 2;
-  // The key that signed, when it is not derived from the sender's network
-  // key, as for a v3 signers' UTXO, whose keys come from epoch keys.
-  crypto.PublicKey public_key = 3;
 }
 
 // A signer's signed readiness to rotate to a key set at the enclosing
@@ -141,17 +136,6 @@ message RotationReadiness {
   crypto.Uint256 key_set_id = 1;
   // The height of the enclosing message's Bitcoin chain tip.
   uint64 chain_tip_height = 2;
-  // The following three fields are set together, once rotations go
-  // through sbtc-settlement, and are absent before then.
-  //
-  // The Bitcoin height of the PoX cycle midpoint naming the epoch at the
-  // enclosing message's Bitcoin chain tip.
-  uint64 epoch_height = 3;
-  // The sender's epoch key for that epoch.
-  crypto.PublicKey epoch_key = 4;
-  // A signature by the epoch key over the epoch, the sender's network key
-  // and the epoch key.
-  crypto.EcdsaSignature proof_of_possession = 5;
 }
 
 // This type is a container for all deposits and withdrawals that are part
@@ -163,4 +147,3 @@ message TxRequestIds {
   // transaction.
   repeated QualifiedRequestId withdrawals = 2;
 }
-

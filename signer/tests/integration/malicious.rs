@@ -497,7 +497,7 @@ async fn dkg_verification_failure_does_not_block_deposit_sweep() {
     let txids = ctx.bitcoin_client.inner_client().get_raw_mempool().unwrap();
     assert!(
         txids.iter().any(|txid| {
-            let tx = ctx.bitcoin_client.get_tx_with_index(txid).unwrap().unwrap();
+            let tx = ctx.bitcoin_client.get_tx(txid).unwrap().unwrap();
             tx.tx
                 .input
                 .iter()
@@ -574,7 +574,7 @@ async fn dkg_verification_failure_does_not_block_deposit_sweep() {
     let sweep_txid = txids
         .iter()
         .find(|txid| {
-            let tx = ctx.bitcoin_client.get_tx_with_index(txid).unwrap().unwrap();
+            let tx = ctx.bitcoin_client.get_tx(txid).unwrap().unwrap();
             tx.tx
                 .input
                 .iter()

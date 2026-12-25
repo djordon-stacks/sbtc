@@ -8,18 +8,19 @@
 ;; expired withdrawal requests in one call. Anyone can also `reject` an
 ;; expired withdrawal request.
 ;;
-;; This contract takes the governance role after the deposit and withdrawal
-;; roles move to their settlement contracts. Key rotations and later role
-;; changes then call the registry from here. The signer principal authorizes
+;; The signer principal calls `activate` once to start settling. It moves the
+;; deposit and withdrawal roles to their settlement contracts and the
+;; governance role to this one. Key rotations and later role changes then
+;; call the registry from here. The signer principal authorizes
 ;; administrative calls.
 ;;
 ;; See contracts/SETTLEMENT.md for the sweep layout and the commitment.
 
 ;; Error codes
 
-;; The caller of `set-signers-utxo` is not the registry's signer principal
+;; The caller is not the registry's signer principal
 (define-constant ERR_UNAUTHORIZED (err u700))
-;; `set-signers-utxo` has not been called
+;; `activate` has not been called
 (define-constant ERR_NOT_INITIALIZED (err u701))
 ;; sbtc-settlement-deposit or sbtc-settlement-withdrawal does not hold its
 ;; role
@@ -36,13 +37,18 @@
 (define-constant ERR_BURN_HASH (err u707))
 ;; The signer key set or threshold is invalid.
 (define-constant ERR_SIGNER_KEYS (err u708))
+;; `activate` was already called
+(define-constant ERR_ALREADY_ACTIVATED (err u709))
+;; The Bitcoin block given to `activate` is not the one at the given height
+(define-constant ERR_SWEEP_BLOCK (err u710))
 
 ;; protocol contract types
+(define-constant GOVERNANCE_ROLE 0x00)
 (define-constant DEPOSIT_ROLE 0x01)
 (define-constant WITHDRAWAL_ROLE 0x02)
 
 ;; Output 1 of a sweep is an OP_RETURN whose data starts with
-;; `<2 magic bytes> 0x03 <position> <count> <commitment>`.
+;; `<2 magic bytes> 0x03 <commitment>`.
 (define-constant COMMITMENT_VERSION 0x03)
 
 ;; Stacks multisig addresses hash the Bitcoin P2SH redeem script.
@@ -72,8 +78,7 @@
 
 ;; The signers' UTXO: the outpoint that the next sweep spends in input 0,
 ;; the height of the burn block that confirmed it, and its amount in sats.
-;; `none` until `set-signers-utxo` is called. The txid is in the displayed
-;; order.
+;; `none` until `activate` is called. The txid is in the displayed order.
 (define-data-var signers-utxo (optional { txid: (buff 32), vout: uint, height: uint, amount: uint }) none)
 
 ;; Every successful rotation gets the next key-set number. A key set can
@@ -85,17 +90,20 @@
 	threshold: uint,
 })
 
-;; The package of the last settled sweep: the sweep's position in it, the
-;; number of sweeps in it, and the confirmation height of the signers'
-;; UTXO that its first sweep spent.
+;; The locktime of the last settled sweep, zero before the first. No later
+;; sweep can pay a request whose deadline is before it, so such a request
+;; can be rejected.
 ;;
-;; The signers build a package of chained sweeps from a confirmed
-;; signers' UTXO, and only pay a request in it if that UTXO confirmed at
-;; or before the request's deadline. A later sweep in the package can
-;; confirm after the deadline, so the deadline is checked against the
-;; package's root height rather than the UTXO each sweep spends.
-(define-data-var last-package { position: uint, count: uint, root-height: uint }
-	{ position: u0, count: u1, root-height: u0 })
+;; The signers set a sweep's locktime to the Bitcoin height they sign it
+;; at, and only pay a request at or before its deadline. Sweeps settle in
+;; chain order, and their locktimes never decrease: the sweeps in a package
+;; share one, and the signers only start a package from a confirmed sweep,
+;; which Bitcoin confirms above its locktime.
+;;
+;; The height at which a sweep confirms would not do. A reorg can move it
+;; past the deadline of a request that a signed sweep still pays, while the
+;; locktime is part of the sweep.
+(define-data-var expiry-height uint u0)
 
 ;; Read-only functions
 
@@ -115,19 +123,11 @@
 	(var-get signers-utxo)
 )
 
-;; The package of the last settled sweep, which a successor contract also
-;; takes over.
-(define-read-only (get-package)
-	(var-get last-package)
-)
-
 ;; The height that no later sweep can pay a request from: a request whose
-;; deadline is before it can be rejected. `none` until `set-signers-utxo`
-;; is called.
+;; deadline is before it can be rejected. A successor contract also takes
+;; it over.
 (define-read-only (get-expiry-height)
-	(match (var-get signers-utxo)
-		utxo (some (expiry-height (var-get last-package) (get height utxo)))
-		none)
+	(var-get expiry-height)
 )
 
 ;; Whether sbtc-settlement-deposit and sbtc-settlement-withdrawal hold the
@@ -161,11 +161,10 @@
 	(some (sha256 (try! (to-consensus-buff? settlement))))
 )
 
-;; Read the package position, package count and commitment from a
-;; settlement `OP_RETURN` script, which pushes
-;; `<2 magic bytes> 0x03 <position> <count> <32-byte commitment>`
-;; followed by the encoded IDs of the withdrawals that the sweep pays.
-;; Returns `none` if `script` is not one.
+;; Read the commitment from a settlement `OP_RETURN` script, which pushes
+;; `<2 magic bytes> 0x03 <32-byte commitment>` followed by the encoded IDs
+;; of the withdrawals that the sweep pays. Returns `none` if `script` is
+;; not one.
 ;;
 ;; The push is a direct push of up to 75 bytes, or an OP_PUSHDATA1 once
 ;; the IDs make the data longer. The magic bytes depend on the network,
@@ -184,15 +183,11 @@
 		(if (and
 				(is-eq (element-at? script u0) (some 0x6a))
 				(or pushdata1 (<= data-length u75))
-				(>= data-length u37)
+				(>= data-length u35)
 				(is-eq (len script) (+ start data-length))
 				(is-eq (element-at? script (+ start u2)) (some COMMITMENT_VERSION))
 			)
-			(some {
-				position: (buff-to-uint-le (try! (element-at? script (+ start u3)))),
-				count: (buff-to-uint-le (try! (element-at? script (+ start u4)))),
-				commitment: (try! (slice? script (+ start u5) (+ start u37))),
-			})
+			(slice? script (+ start u3) (+ start u35))
 			none)
 	)
 )
@@ -200,7 +195,6 @@
 ;; Public functions
 
 ;; Rotate the Stacks signer set and assign the next key-set number.
-;; Signers validate the PoX schedule and announced proofs before signing.
 ;; The principal is derived here from the keys and threshold.
 (define-public (rotate-keys
 		(new-keys (list 128 (buff 33)))
@@ -330,25 +324,53 @@
 	)
 )
 
-;; Set the signers' UTXO: the outpoint that the next sweep spends in input
-;; 0, its confirmation height and its amount. The next sweep starts a
-;; package.
+;; Start settling from `utxo`, the signers' UTXO that the first settlement
+;; sweep spends, and take over the protocol: the deposit and withdrawal
+;; roles move to their settlement contracts, and the governance role to this
+;; contract.
 ;;
-;; Only the registry's signer principal can call this: once to start
-;; settling, and again to recover if a transaction that spends the stored
-;; UTXO cannot be settled.
+;; `burn-hash` is the hash of the burn block at `sweep-height`, the one that
+;; confirmed the first settlement sweep. A sweep of an earlier version can
+;; spend the same UTXO, and nothing could complete its requests after this
+;; call. If a reorg replaces the settlement sweep with one, the hash no
+;; longer matches and this call fails on the new fork.
+;;
+;; Only the registry's signer principal can call this, and only once, while
+;; sbtc-bootstrap-signers holds the governance role. It happens in one call
+;; so that at any time either the original contracts or the settlement
+;; contracts hold every role.
+(define-public (activate
+		(utxo { txid: (buff 32), vout: uint, height: uint, amount: uint })
+		(sweep-height uint)
+		(burn-hash (buff 32))
+	)
+	(begin
+		(asserts! (is-none (var-get signers-utxo)) ERR_ALREADY_ACTIVATED)
+		(asserts! (is-eq (some burn-hash) (get-burn-block-info? header-hash sweep-height)) ERR_SWEEP_BLOCK)
+		;; These also check that tx-sender is the signer principal.
+		(try! (contract-call? .sbtc-bootstrap-signers update-protocol-contract-wrapper
+			DEPOSIT_ROLE .sbtc-settlement-deposit))
+		(try! (contract-call? .sbtc-bootstrap-signers update-protocol-contract-wrapper
+			WITHDRAWAL_ROLE .sbtc-settlement-withdrawal))
+		(try! (contract-call? .sbtc-bootstrap-signers update-protocol-contract-wrapper
+			GOVERNANCE_ROLE current-contract))
+		(store-signers-utxo utxo)
+	)
+)
+
+;; Set the signers' UTXO: the outpoint that the next sweep spends in input
+;; 0, its confirmation height and its amount. The expiry height stays as it
+;; is until the next sweep settles.
+;;
+;; Only the registry's signer principal can call this, after `activate`, to
+;; recover if a transaction that spends the stored UTXO cannot be settled.
 (define-public (set-signers-utxo
 		(utxo { txid: (buff 32), vout: uint, height: uint, amount: uint })
 	)
 	(begin
 		(asserts! (is-eq tx-sender (contract-call? .sbtc-registry get-current-signer-principal)) ERR_UNAUTHORIZED)
-		(var-set signers-utxo (some utxo))
-		(var-set last-package { position: u0, count: u1, root-height: (get height utxo) })
-		(print {
-			topic: "set-signers-utxo",
-			signers-utxo: utxo,
-		})
-		(ok true)
+		(asserts! (is-some (var-get signers-utxo)) ERR_NOT_INITIALIZED)
+		(store-signers-utxo utxo)
 	)
 )
 
@@ -394,17 +416,29 @@
 ;; later sweep can pay it then, as `expiry-height` explains.
 ;; sbtc-settlement-withdrawal checks the deadline.
 (define-public (reject (request-id uint))
-	(let
-		(
-			(utxo (unwrap! (var-get signers-utxo) ERR_NOT_INITIALIZED))
-		)
+	(begin
+		(asserts! (is-some (var-get signers-utxo)) ERR_NOT_INITIALIZED)
 		(asserts! (is-active) ERR_NOT_ACTIVE)
 		(contract-call? .sbtc-settlement-withdrawal reject-withdrawal request-id
-			(expiry-height (var-get last-package) (get height utxo)))
+			(var-get expiry-height))
 	)
 )
 
 ;; Private functions
+
+;; Store the signers' UTXO and print it.
+(define-private (store-signers-utxo
+		(utxo { txid: (buff 32), vout: uint, height: uint, amount: uint })
+	)
+	(begin
+		(var-set signers-utxo (some utxo))
+		(print {
+			topic: "set-signers-utxo",
+			signers-utxo: utxo,
+		})
+		(ok true)
+	)
+)
 
 ;; Settle a sweep whose block header was checked: `merkle-root` and
 ;; `burn-hash` are the merkle root and hash of the header of the burn
@@ -417,13 +451,8 @@
 ;; completes the deposits and sbtc-settlement-withdrawal accepts the
 ;; withdrawals, rejects expired requests and records the sweep's fee, each
 ;; in one call. Last, it stores output 0 as the new signers' UTXO and the
-;; sweep's package. A deposit or withdrawal that fails its checks is
-;; skipped, never failing the call.
-;;
-;; A sweep at position 0 starts a package, and its root height is the
-;; stored signers' UTXO's height. Any other sweep is taken to be the next
-;; one in the last sweep's package and keeps its root height. The
-;; position and count are not checked against the last sweep's.
+;; sweep's locktime as the expiry height. A deposit or withdrawal that fails
+;; its checks is skipped, never failing the call.
 ;;
 ;; The sweep's fee is the stored signers' UTXO amount plus the deposit
 ;; amounts, less the outputs, and each deposit and withdrawal is charged
@@ -460,14 +489,8 @@
 				(signers-input (unwrap! (element-at? inputs u0) ERR_INPUT_COUNT))
 				(signers-output (unwrap! (element-at? outputs u0) ERR_OUTPUT_COUNT))
 				(commitment-output (unwrap! (element-at? outputs u1) ERR_OUTPUT_COUNT))
-				(op-return (unwrap! (read-commitment-script (get script commitment-output)) ERR_COMMITMENT))
-				(position (get position op-return))
-				(count (get count op-return))
-				(new-package {
-					position: position,
-					count: count,
-					root-height: (if (is-eq position u0) (get height utxo) (get root-height (var-get last-package))),
-				})
+				(sweep-commitment (unwrap! (read-commitment-script (get script commitment-output)) ERR_COMMITMENT))
+				(new-expiry-height (get locktime parsed))
 				(new-utxo { txid: sweep-txid, vout: u0, height: height, amount: (get value signers-output) })
 				(request-count (+ (len deposits) (len withdrawals)))
 				(fee (request-fee
@@ -486,7 +509,7 @@
 			(asserts! (is-eq (len outputs) (+ u2 (len withdrawals))) ERR_OUTPUT_COUNT)
 
 			;; Output 1 commits to the settlement data
-			(asserts! (is-eq (some (get commitment op-return)) (settlement-commitment settlement)) ERR_COMMITMENT)
+			(asserts! (is-eq (some sweep-commitment) (settlement-commitment settlement)) ERR_COMMITMENT)
 
 			;; Complete the deposits, skipping those that fail
 			(map print-deposit
@@ -509,14 +532,14 @@
 						burn-hash
 						height
 						sweep-txid
-						(expiry-height new-package height))))
+						new-expiry-height)))
 				)
 				(map print-withdrawal withdrawals (get accepted settled) INDEXES)
 				(map print-reject (get rejected settled))
 			)
 
 			(var-set signers-utxo (some new-utxo))
-			(var-set last-package new-package)
+			(var-set expiry-height new-expiry-height)
 
 			(print {
 				topic: "settle",
@@ -525,29 +548,11 @@
 				burn-height: height,
 				fee: fee,
 				signers-utxo: new-utxo,
-				package: new-package,
+				expiry-height: new-expiry-height,
 			})
 			(ok true)
 		)
 	)
-)
-
-;; The height that no sweep after one in `sweep-package` can pay a request
-;; from, where `utxo-height` is the confirmation height of the signers'
-;; UTXO that the sweep created.
-;;
-;; The signers only pay a request in a package whose root height is at or
-;; before the request's deadline. After the last sweep of a package, the
-;; next sweep starts one from the sweep's UTXO, so the expiry height is
-;; `utxo-height`. Otherwise the next sweep may still be in the same
-;; package, so the expiry height is its root height.
-(define-private (expiry-height
-		(sweep-package { position: uint, count: uint, root-height: uint })
-		(utxo-height uint)
-	)
-	(if (is-eq (+ (get position sweep-package) u1) (get count sweep-package))
-		utxo-height
-		(get root-height sweep-package))
 )
 
 ;; Print the `settle-deposit` event of deposit `index`, with the result

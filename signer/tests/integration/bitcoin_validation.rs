@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::ops::Deref as _;
 
 use bitcoin::ScriptBuf;
+use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash as _;
 use rand::Rng as _;
 use rand::rngs::OsRng;
@@ -63,7 +64,7 @@ where
         .signer
         .op_return_version(btc_ctx.chain_tip_height);
     SignerBtcState {
-        output_key_set: btc_ctx.signer_set.output_key_set().unwrap(),
+        output_key_set: btc_ctx.signer_set.output_key_set(),
         utxo: signer_utxo,
         fee_rate: request.fee_rate,
         last_fees: request
@@ -73,7 +74,7 @@ where
             .unwrap(),
         op_return_version,
         magic_bytes: *b"T3",
-        settlement: None,
+        lock_time: LockTime::ZERO,
     }
 }
 

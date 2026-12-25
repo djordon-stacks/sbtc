@@ -13,7 +13,6 @@ use std::time::Duration;
 use blockstack_lib::types::chainstate::StacksAddress;
 
 use crate::bitcoin::utxo::BitcoinSignerSet;
-use crate::bitcoin::utxo::SignerUtxoKeySet;
 use crate::bitcoin::utxo::UnsignedMockTransaction;
 use crate::bitcoin::validation::BitcoinTxContext;
 use crate::bitcoin::validation::InputValidationResult;
@@ -39,15 +38,12 @@ use crate::message::StacksTransactionSignRequest;
 use crate::message::WstsMessageId;
 use crate::metrics::Metrics;
 use crate::network;
-use crate::signer_utxo_keys;
-use crate::signer_utxo_keys::registry_private_key;
 use crate::stacks::api::SignerSetInfo;
 use crate::stacks::contracts::AsContractCall as _;
 use crate::stacks::contracts::ContractCall;
 use crate::stacks::contracts::ReqContext;
 use crate::stacks::contracts::SmartContract;
 use crate::stacks::contracts::StacksTx;
-use crate::stacks::settlement::HandoffStep;
 use crate::stacks::wallet::MultisigTx;
 use crate::stacks::wallet::SignerWallet;
 use crate::storage::DbRead;
@@ -240,8 +236,8 @@ pub enum StacksSignRequestId {
     SmartContract(SmartContract),
     /// An STX transfer from a previous signer principal
     StxTransfer(StacksAddress),
-    /// A step of the hand-off to the settlement contracts
-    Handoff(HandoffStep),
+    /// The `activate` call of `sbtc-settlement`
+    ActivateSettlement,
     /// The `settle` call for a sweep
     Settle(bitcoin::Txid),
 }
@@ -271,14 +267,11 @@ impl StacksSignRequestId {
             StacksTx::SettlementContract(deploy) => {
                 StacksSignRequestId::SmartContract(deploy.contract)
             }
-            StacksTx::ContractCall(ContractCall::SetSignersUtxo(_)) => {
-                StacksSignRequestId::Handoff(HandoffStep::SetSignersUtxo)
-            }
-            StacksTx::ContractCall(ContractCall::UpdateProtocolContract(contract)) => {
-                StacksSignRequestId::Handoff(HandoffStep::MoveRole(contract.role))
+            StacksTx::ContractCall(ContractCall::ActivateSettlement(_)) => {
+                StacksSignRequestId::ActivateSettlement
             }
             StacksTx::ContractCall(ContractCall::Settle(contract)) => {
-                StacksSignRequestId::Settle(contract.txid())
+                StacksSignRequestId::Settle(contract.args.txid())
             }
             StacksTx::ContractCall(ContractCall::RejectExpiredWithdrawal(contract)) => {
                 StacksSignRequestId::CompleteWithdrawal(contract.request_id)
@@ -304,7 +297,7 @@ impl std::fmt::Display for StacksSignRequestId {
                 write!(f, "SmartContract({smart_contract})")
             }
             StacksSignRequestId::StxTransfer(origin) => write!(f, "StxTransfer({origin})"),
-            StacksSignRequestId::Handoff(step) => write!(f, "Handoff({step:?})"),
+            StacksSignRequestId::ActivateSettlement => write!(f, "ActivateSettlement"),
             StacksSignRequestId::Settle(txid) => write!(f, "Settle({txid})"),
         }
     }
@@ -324,7 +317,6 @@ fn run_loop_message_filter(signal: &SignerSignal) -> bool {
                 | message::Payload::RotationReadiness(_)
         ),
         SignerSignal::Command(SignerCommand::Shutdown)
-        | SignerSignal::Event(SignerEvent::BitcoinBlockObserved(_))
         | SignerSignal::Event(SignerEvent::TxCoordinator(TxCoordinatorEvent::MessageGenerated(
             _,
         ))) => true,
@@ -386,7 +378,6 @@ where
                 SignerSignal::Command(SignerCommand::Shutdown) => break,
                 SignerSignal::Command(SignerCommand::P2PPublish(_)) => {}
                 SignerSignal::Event(event) => match event {
-                    SignerEvent::BitcoinBlockObserved(_) => {}
                     SignerEvent::TxCoordinator(TxCoordinatorEvent::MessageGenerated(msg))
                     | SignerEvent::P2P(P2PEvent::MessageReceived(msg)) => {
                         match self.handle_signer_message(&msg).await {
@@ -502,16 +493,6 @@ where
             return Err(Error::UnknownSigHash(request.sighash));
         };
 
-        if signing_info.will_sign && matches!(signing_info.key_set_id, model::KeySetId::V3(_)) {
-            let response = signer_utxo_keys::sign_signer_utxo_sighash(
-                &self.context,
-                &signing_info.key_set_id,
-                request.sighash,
-            )
-            .await?;
-            return self.send_message(response, &chain_tip.block_hash).await;
-        }
-
         let is_v2 = matches!(signing_info.key_set_id, model::KeySetId::V2(_));
         if !signing_info.will_sign || !is_v2 {
             return Err(Error::InvalidSigHash(
@@ -527,7 +508,6 @@ where
         let response = BitcoinSignatureResponse {
             sighash: request.sighash,
             signature: secp256k1::SECP256K1.sign_schnorr(&message, &keypair),
-            public_key: None,
         };
 
         self.send_message(response, &chain_tip.block_hash).await
@@ -644,13 +624,6 @@ where
         db.write_bitcoin_withdrawals_outputs(&withdrawals_outputs)
             .await?;
 
-        // Store the key set so we can recognize and sign for each v3 UTXO.
-        for valid_tx in valid_txs {
-            if let SignerUtxoKeySet::V3(key_set) = &valid_tx.reports.signer_state.output_key_set {
-                db.write_signer_utxo_key_set(key_set).await?;
-            }
-        }
-
         self.send_message(BitcoinPreSignAck, &chain_tip.block_hash)
             .await?;
 
@@ -686,15 +659,7 @@ where
             return Err(Error::SignerCoordinatorTxidMismatch(txid, request.txid));
         }
 
-        let is_member = |key: &PublicKey| wallet.public_keys().contains(key);
-        let signing_key = registry_private_key(
-            &self.context,
-            self.signer_private_key,
-            chain_tip.block_height,
-            is_member,
-        )
-        .await?;
-        let signature = crate::signature::sign_stacks_tx(multi_sig.tx(), &signing_key);
+        let signature = crate::signature::sign_stacks_tx(multi_sig.tx(), &self.signer_private_key);
 
         let msg = message::StacksTransactionSignature { txid, signature };
 
@@ -742,6 +707,7 @@ where
         }
 
         let db = self.context.get_storage();
+        let public_key = self.signer_public_key();
         let state = self.context.state();
 
         // There is one check that applies to all Stacks transactions, and
@@ -776,20 +742,9 @@ where
             },
         };
 
-        let is_member = |key: &PublicKey| signer_set_info.signer_set.contains(key);
-        registry_private_key(
-            &self.context,
-            self.signer_private_key,
-            chain_tip.block_height,
-            is_member,
-        )
-        .await
-        .map_err(|error| match error {
-            Error::SignerUtxoKeyMismatch => {
-                Error::ValidationSignerSet(signer_set_info.aggregate_key)
-            }
-            other => other,
-        })?;
+        if !signer_set_info.signer_set.contains(&public_key) {
+            return Err(Error::ValidationSignerSet(signer_set_info.aggregate_key));
+        }
 
         let stacks_chain_tip = state.stacks_chain_tip().ok_or(Error::NoStacksChainTip)?;
 
@@ -824,11 +779,8 @@ where
                 smart_contract.validate(ctx, &req_ctx).await?
             }
             StacksTx::StxTransfer(transfer) => transfer.validate(ctx, request.tx_fee).await?,
-            StacksTx::SettlementContract(deploy) => deploy.validate(ctx, &req_ctx).await?,
-            StacksTx::ContractCall(ContractCall::SetSignersUtxo(contract)) => {
-                contract.validate(ctx, &req_ctx).await?
-            }
-            StacksTx::ContractCall(ContractCall::UpdateProtocolContract(contract)) => {
+            StacksTx::SettlementContract(deploy) => deploy.validate(ctx).await?,
+            StacksTx::ContractCall(ContractCall::ActivateSettlement(contract)) => {
                 contract.validate(ctx, &req_ctx).await?
             }
             StacksTx::ContractCall(ContractCall::Settle(contract)) => {
@@ -2052,7 +2004,7 @@ mod tests {
             context.config().signer.public_key()
         );
         std::assert_matches!(
-            btc_context.signer_set.output_key_set().unwrap(),
+            btc_context.signer_set.output_key_set(),
             SignerUtxoKeySet::V2(_)
         );
         let BitcoinSignerSet::V2 { signer_public_keys, .. } = btc_context.signer_set else {
@@ -2096,7 +2048,7 @@ mod tests {
         let btc_context = bitcoin_tx_context(&context, &chain_tip).await.unwrap();
 
         assert_eq!(
-            btc_context.signer_set.output_key_set().unwrap(),
+            btc_context.signer_set.output_key_set(),
             SignerUtxoKeySet::V1(registry_key.into())
         );
         let BitcoinSignerSet::V1 {

@@ -32,16 +32,14 @@ message StacksTransactionSignRequest {
     StxTransfer stx_transfer = 10;
     // A settlement contract deployment
     SettlementContractDeploy settlement_contract = 11;
-    // The `set-signers-utxo` contract call of sbtc-settlement
-    SetSignersUtxo set_signers_utxo = 12;
-    // The `update-protocol-contract-wrapper` contract call
-    UpdateProtocolContract update_protocol_contract = 13;
+    // The `activate` contract call of sbtc-settlement
+    ActivateSettlement activate_settlement = 12;
     // The `settle` contract call of sbtc-settlement
-    SettleSweep settle = 14;
+    SettleSweep settle = 13;
     // The `reject` contract call of sbtc-settlement
-    RejectExpiredWithdrawal reject_expired_withdrawal = 15;
+    RejectExpiredWithdrawal reject_expired_withdrawal = 14;
     // The `rotate-keys` contract call of sbtc-settlement
-    SettlementRotateKeys settlement_rotate_keys = 16;
+    SettlementRotateKeys settlement_rotate_keys = 15;
   }
 }
 
@@ -60,10 +58,23 @@ message SettleSweep {
   uint64 height = 5;
   // The sweep, serialized without witness data.
   bytes tx = 6;
-  // The Clarity consensus serialization of the sweep's settlement data.
-  bytes settlement = 7;
+  // The deposits that the sweep mints, in input order.
+  repeated SettledDeposit deposits = 7;
+  // The IDs of the withdrawal requests that the sweep pays, in output
+  // order.
+  repeated uint64 withdrawals = 9;
   // The address that deployed sbtc-settlement.
   stacks.StacksAddress deployer = 8;
+}
+
+// A deposit that a settlement sweep mints.
+message SettledDeposit {
+  // The deposit's outpoint, which the sweep spends.
+  bitcoin.OutPoint outpoint = 1;
+  // The deposit's amount, in sats.
+  uint64 amount = 2;
+  // The principal to mint to.
+  stacks.StacksPrincipal recipient = 3;
 }
 
 // The `reject` contract call of sbtc-settlement for an expired withdrawal
@@ -85,27 +96,22 @@ message SettlementContractDeploy {
   stacks.StacksAddress deployer = 3;
 }
 
-// The `set-signers-utxo` contract call of sbtc-settlement.
-message SetSignersUtxo {
-  // The signers' UTXO that the first v3 sweep spends.
+// The `activate` contract call of sbtc-settlement.
+message ActivateSettlement {
+  // The signers' UTXO that the first settlement sweep spends.
   bitcoin.OutPoint outpoint = 1;
-  // The height of the bitcoin block that confirmed it.
+  // The height of the bitcoin block that confirmed the UTXO.
   uint64 height = 2;
   // The address that deployed sbtc-settlement.
   stacks.StacksAddress deployer = 3;
   // The amount of the signers' UTXO, in sats.
   uint64 amount = 4;
-}
-
-// The `update-protocol-contract-wrapper` contract call of
-// sbtc-bootstrap-signers that moves a role to a settlement contract.
-message UpdateProtocolContract {
-  // The role: 0 for governance, 1 for deposit and 2 for withdrawal.
-  uint32 role = 1;
-  // The contract that takes the role.
-  stacks.StacksPrincipal contract = 2;
-  // The address that deployed the original sBTC contracts.
-  stacks.StacksAddress deployer = 3;
+  // The hash of the bitcoin block that confirmed the first settlement
+  // sweep.
+  bitcoin.BitcoinBlockHash sweep_block_hash = 5;
+  // The height of the bitcoin block that confirmed the first settlement
+  // sweep.
+  uint64 sweep_block_height = 6;
 }
 
 // An STX transfer from a previous signer principal to the current one.
@@ -230,12 +236,10 @@ message RotateKeys {
   // The Bitcoin block hash uniquely identifying a v2 rotation. Exactly one
   // of this field and aggregate_key is populated.
   bitcoin.BitcoinBlockHash bitcoin_block_hash = 5;
-  reserved 6, 7;
-  reserved "epoch_height", "periodic";
 }
 
-// The `rotate-keys` contract call of sbtc-settlement, which rotates the
-// registry to the signers' epoch keys.
+// The `rotate-keys` contract call of sbtc-settlement, which replaces
+// `rotate-keys-wrapper` once sbtc-settlement holds the governance role.
 message SettlementRotateKeys {
   // The new signer set.
   repeated crypto.PublicKey new_keys = 1;

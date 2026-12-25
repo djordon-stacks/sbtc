@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 use bitcoin::OutPoint;
+use bitcoin::TxMerkleNode;
 use bitcoin::hashes::Hash as _;
 use clarity::codec::StacksMessageCodec as _;
 use clarity::vm::types::PrincipalData;
@@ -61,7 +62,6 @@ use crate::message::WstsMessage;
 use crate::message::WstsMessageId;
 use crate::proto;
 use crate::stacks::contracts::AcceptWithdrawalV1;
-use crate::stacks::contracts::AsContractCall as _;
 use crate::stacks::contracts::CompleteDepositV1;
 use crate::stacks::contracts::ContractCall;
 use crate::stacks::contracts::RejectWithdrawalV1;
@@ -70,12 +70,11 @@ use crate::stacks::contracts::SettlementRotateKeys;
 use crate::stacks::contracts::SmartContract;
 use crate::stacks::contracts::StacksTx;
 use crate::stacks::contracts::StxTransferV1;
+use crate::stacks::settlement::ActivateSettlement;
 use crate::stacks::settlement::RejectExpiredWithdrawal;
-use crate::stacks::settlement::SetSignersUtxo;
 use crate::stacks::settlement::SettleCall;
 use crate::stacks::settlement::SettlementContractDeploy;
 use crate::stacks::settlement::SettlementUtxo;
-use crate::stacks::settlement::UpdateProtocolContract;
 use crate::storage::model::BitcoinBlockHash;
 use crate::storage::model::BitcoinTxId;
 use crate::storage::model::QualifiedRequestId;
@@ -83,10 +82,10 @@ use crate::storage::model::RegistryKey;
 use crate::storage::model::StacksBlockHash;
 use crate::storage::model::StacksPrincipal;
 use crate::storage::model::StacksTxId;
-use sbtc::settlement::ProtocolRole;
+use sbtc::settlement::SettleArgs;
+use sbtc::settlement::SettledDeposit;
+use sbtc::settlement::SettlementData;
 use sbtc::settlement::SettlementProof;
-use sbtc::signer_utxo_keys::EpochKeyAnnouncement;
-use sbtc::signer_utxo_keys::KeyEpoch;
 
 use super::wsts_message;
 
@@ -630,76 +629,81 @@ impl TryFrom<proto::SettlementContractDeploy> for SettlementContractDeploy {
     }
 }
 
-impl From<SetSignersUtxo> for proto::SetSignersUtxo {
-    fn from(value: SetSignersUtxo) -> Self {
-        proto::SetSignersUtxo {
+impl From<ActivateSettlement> for proto::ActivateSettlement {
+    fn from(value: ActivateSettlement) -> Self {
+        proto::ActivateSettlement {
             outpoint: Some(value.utxo.outpoint.into()),
             height: *value.utxo.height,
             amount: value.utxo.amount,
+            sweep_block_height: *value.sweep_block_height,
+            sweep_block_hash: Some(value.sweep_block_hash.into()),
             deployer: Some(value.deployer.into()),
         }
     }
 }
 
-impl TryFrom<proto::SetSignersUtxo> for SetSignersUtxo {
+impl TryFrom<proto::ActivateSettlement> for ActivateSettlement {
     type Error = Error;
-    fn try_from(value: proto::SetSignersUtxo) -> Result<Self, Self::Error> {
-        Ok(SetSignersUtxo {
+    fn try_from(value: proto::ActivateSettlement) -> Result<Self, Self::Error> {
+        Ok(ActivateSettlement {
             utxo: SettlementUtxo {
                 outpoint: value.outpoint.required()?.try_into()?,
                 height: value.height.into(),
                 amount: value.amount,
             },
+            sweep_block_height: value.sweep_block_height.into(),
+            sweep_block_hash: value.sweep_block_hash.required()?.try_into()?,
             deployer: value.deployer.required()?.try_into()?,
         })
     }
 }
 
-impl From<UpdateProtocolContract> for proto::UpdateProtocolContract {
-    fn from(value: UpdateProtocolContract) -> Self {
-        proto::UpdateProtocolContract {
-            role: value.role.to_byte().into(),
-            contract: Some(StacksPrincipal::from(value.contract).into()),
-            deployer: Some(value.deployer.into()),
+impl From<SettledDeposit> for proto::SettledDeposit {
+    fn from(value: SettledDeposit) -> Self {
+        proto::SettledDeposit {
+            outpoint: Some(value.outpoint.into()),
+            amount: value.amount,
+            recipient: Some(StacksPrincipal::from(value.recipient).into()),
         }
     }
 }
 
-impl TryFrom<proto::UpdateProtocolContract> for UpdateProtocolContract {
+impl TryFrom<proto::SettledDeposit> for SettledDeposit {
     type Error = Error;
-    fn try_from(value: proto::UpdateProtocolContract) -> Result<Self, Self::Error> {
-        let role = match value.role {
-            0 => ProtocolRole::Governance,
-            1 => ProtocolRole::Deposit,
-            2 => ProtocolRole::Withdrawal,
-            _ => return Err(Error::TypeConversion),
-        };
-        let contract: StacksPrincipal = value.contract.required()?.try_into()?;
-        Ok(UpdateProtocolContract {
-            role,
-            contract: contract.into(),
-            deployer: value.deployer.required()?.try_into()?,
+    fn try_from(value: proto::SettledDeposit) -> Result<Self, Self::Error> {
+        let recipient: StacksPrincipal = value.recipient.required()?.try_into()?;
+        Ok(SettledDeposit {
+            outpoint: value.outpoint.required()?.try_into()?,
+            amount: value.amount,
+            recipient: recipient.into(),
         })
     }
 }
 
 impl From<SettleCall> for proto::SettleSweep {
     fn from(value: SettleCall) -> Self {
-        let proof = value.proof();
+        let args = value.args;
+        let proof = args.proof();
+        let settlement = args.settlement();
         proto::SettleSweep {
-            header: proof.header.to_vec(),
-            tx_index: proof.tx_index,
-            tx_count: proof.tx_count,
+            header: bitcoin::consensus::serialize(proof.header()),
+            tx_index: proof.tx_index(),
+            tx_count: proof.tx_count(),
             hashes: proof
-                .hashes
+                .hashes()
                 .iter()
-                .copied()
-                .map(proto::Uint256::from)
+                .map(|hash| proto::Uint256::from(hash.to_byte_array()))
                 .collect(),
-            height: *value.height(),
-            tx: value.tx().to_vec(),
-            settlement: value.settlement().to_vec(),
-            deployer: Some(value.deployer_address().clone().into()),
+            height: args.height(),
+            tx: bitcoin::consensus::serialize(args.sweep()),
+            deposits: settlement
+                .deposits()
+                .iter()
+                .cloned()
+                .map(Into::into)
+                .collect(),
+            withdrawals: settlement.withdrawals().to_vec(),
+            deployer: Some(value.deployer.into()),
         }
     }
 }
@@ -707,19 +711,26 @@ impl From<SettleCall> for proto::SettleSweep {
 impl TryFrom<proto::SettleSweep> for SettleCall {
     type Error = Error;
     fn try_from(value: proto::SettleSweep) -> Result<Self, Self::Error> {
-        let proof = SettlementProof {
-            header: value.header.try_into().map_err(|_| Error::TypeConversion)?,
-            tx_index: value.tx_index,
-            tx_count: value.tx_count,
-            hashes: value.hashes.into_iter().map(<[u8; 32]>::from).collect(),
-        };
-        SettleCall::new(
-            proof,
-            value.height.into(),
-            value.tx,
-            value.settlement,
-            value.deployer.required()?.try_into()?,
-        )
+        let header =
+            bitcoin::consensus::deserialize(&value.header).map_err(|_| Error::TypeConversion)?;
+        let hashes = value
+            .hashes
+            .into_iter()
+            .map(|hash| TxMerkleNode::from_byte_array(hash.into()))
+            .collect();
+        let proof = SettlementProof::new(header, value.tx_index, value.tx_count, hashes)?;
+        let sweep =
+            bitcoin::consensus::deserialize(&value.tx).map_err(|_| Error::TypeConversion)?;
+        let deposits = value
+            .deposits
+            .into_iter()
+            .map(SettledDeposit::try_from)
+            .collect::<Result<_, _>>()?;
+        let settlement = SettlementData::new(deposits, value.withdrawals)?;
+        Ok(SettleCall {
+            args: SettleArgs::new(proof, value.height, sweep, settlement)?,
+            deployer: value.deployer.required()?.try_into()?,
+        })
     }
 }
 
@@ -764,13 +775,8 @@ impl From<StacksTransactionSignRequest> for proto::StacksTransactionSignRequest 
                 ContractCall::RotateKeysV1(inner) => {
                     proto::stacks_transaction_sign_request::ContractTx::RotateKeys((*inner).into())
                 }
-                ContractCall::SetSignersUtxo(inner) => {
-                    proto::stacks_transaction_sign_request::ContractTx::SetSignersUtxo(
-                        (*inner).into(),
-                    )
-                }
-                ContractCall::UpdateProtocolContract(inner) => {
-                    proto::stacks_transaction_sign_request::ContractTx::UpdateProtocolContract(
+                ContractCall::ActivateSettlement(inner) => {
+                    proto::stacks_transaction_sign_request::ContractTx::ActivateSettlement(
                         (*inner).into(),
                     )
                 }
@@ -834,11 +840,8 @@ impl TryFrom<proto::StacksTransactionSignRequest> for StacksTransactionSignReque
             proto::ContractTx::SettlementContract(inner) => {
                 StacksTx::SettlementContract(inner.try_into()?)
             }
-            proto::ContractTx::SetSignersUtxo(inner) => {
-                StacksTx::ContractCall(ContractCall::SetSignersUtxo(Box::new(inner.try_into()?)))
-            }
-            proto::ContractTx::UpdateProtocolContract(inner) => StacksTx::ContractCall(
-                ContractCall::UpdateProtocolContract(Box::new(inner.try_into()?)),
+            proto::ContractTx::ActivateSettlement(inner) => StacksTx::ContractCall(
+                ContractCall::ActivateSettlement(Box::new(inner.try_into()?)),
             ),
             proto::ContractTx::Settle(inner) => {
                 StacksTx::ContractCall(ContractCall::Settle(Box::new(inner.try_into()?)))
@@ -1594,7 +1597,6 @@ impl From<BitcoinSignatureResponse> for proto::BitcoinSignatureResponse {
         Self {
             sighash: Some(proto::Uint256::from(value.sighash.to_byte_array())),
             signature: Some(value.signature.into()),
-            public_key: value.public_key.map(Into::into),
         }
     }
 }
@@ -1607,21 +1609,15 @@ impl TryFrom<proto::BitcoinSignatureResponse> for BitcoinSignatureResponse {
         Ok(Self {
             sighash: bitcoin::TapSighash::from_byte_array(bytes).into(),
             signature: value.signature.required()?.try_into()?,
-            public_key: value.public_key.map(TryInto::try_into).transpose()?,
         })
     }
 }
 
 impl From<RotationReadiness> for proto::RotationReadiness {
     fn from(value: RotationReadiness) -> Self {
-        let epoch_key = value.epoch_key;
         Self {
             key_set_id: Some(value.key_set_id.to_bytes().into()),
             chain_tip_height: *value.chain_tip_height,
-            epoch_height: epoch_key.map_or(0, |announcement| announcement.epoch.height()),
-            epoch_key: epoch_key.map(|announcement| PublicKey::from(announcement.epoch_key).into()),
-            proof_of_possession: epoch_key
-                .map(|announcement| announcement.proof_of_possession.into()),
         }
     }
 }
@@ -1631,21 +1627,9 @@ impl TryFrom<proto::RotationReadiness> for RotationReadiness {
 
     fn try_from(value: proto::RotationReadiness) -> Result<Self, Self::Error> {
         let key_set_id: [u8; 32] = value.key_set_id.required()?.into();
-        // The epoch key and its proof are sent together or not at all.
-        let epoch_key = if value.epoch_key.is_none() && value.proof_of_possession.is_none() {
-            None
-        } else {
-            let epoch_key: PublicKey = value.epoch_key.required()?.try_into()?;
-            Some(EpochKeyAnnouncement {
-                epoch: KeyEpoch::from_height(value.epoch_height),
-                epoch_key: epoch_key.into(),
-                proof_of_possession: value.proof_of_possession.required()?.try_into()?,
-            })
-        };
         Ok(Self {
             key_set_id: key_set_id.into(),
             chain_tip_height: value.chain_tip_height.into(),
-            epoch_key,
         })
     }
 }
@@ -1699,7 +1683,6 @@ impl From<Payload> for proto::Payload {
             Payload::BitcoinSignatureResponse(inner) => {
                 proto::signer_message::Payload::BitcoinSignatureResponse(inner.into())
             }
-
             Payload::RotationReadiness(inner) => {
                 proto::signer_message::Payload::RotationReadiness(inner.into())
             }
@@ -1738,7 +1721,6 @@ impl TryFrom<proto::Payload> for Payload {
             proto::signer_message::Payload::BitcoinSignatureResponse(inner) => {
                 Payload::BitcoinSignatureResponse(inner.try_into()?)
             }
-
             proto::signer_message::Payload::RotationReadiness(inner) => {
                 Payload::RotationReadiness(inner.try_into()?)
             }
@@ -2141,26 +2123,50 @@ mod tests {
     #[test]
     fn settlement_sign_requests_round_trip() {
         let deployer = StacksAddress::burn_address(false);
-        let settlement = sbtc::settlement::SettlementData {
-            deposits: Vec::new(),
-            withdrawals: vec![7],
+        let deposit = SettledDeposit {
+            outpoint: OutPoint::new(bitcoin::Txid::from_byte_array([1; 32]), 2),
+            amount: 100_000,
+            recipient: PrincipalData::from(deployer.clone()),
         };
-        let proof = SettlementProof {
-            header: [1; 80],
-            tx_index: 3,
-            tx_count: 7,
-            hashes: vec![[2; 32], [3; 32], [4; 32]],
+        let settlement = SettlementData::new(vec![deposit.clone()], Vec::new()).unwrap();
+        let deposit_input = bitcoin::TxIn {
+            previous_output: deposit.outpoint,
+            ..Default::default()
         };
-        let settle = SettleCall::new(
-            proof,
-            900_u64.into(),
-            vec![5; 60],
-            settlement.serialize().unwrap(),
-            deployer.clone(),
-        )
-        .unwrap();
+        let op_return = bitcoin::TxOut {
+            value: bitcoin::Amount::ZERO,
+            script_pubkey: settlement.op_return_script(*b"T3", &[]).unwrap(),
+        };
+        // The settlement OP_RETURN is output 1.
+        let sweep = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn::default(), deposit_input],
+            output: vec![op_return.clone(), op_return],
+        };
+        // A block with only the sweep has the sweep's txid as its merkle
+        // root.
+        let mut header = bitcoin::constants::genesis_block(bitcoin::Network::Regtest).header;
+        header.merkle_root = TxMerkleNode::from_byte_array(sweep.compute_txid().to_byte_array());
+        let proof = SettlementProof::new(header, 0, 1, Vec::new()).unwrap();
+        let args = SettleArgs::new(proof, 900, sweep, settlement).unwrap();
+        let settle = SettleCall {
+            args,
+            deployer: deployer.clone(),
+        };
+        let activate = ActivateSettlement {
+            utxo: SettlementUtxo {
+                outpoint: deposit.outpoint,
+                height: 899_u64.into(),
+                amount: 5_000,
+            },
+            sweep_block_height: 901_u64.into(),
+            sweep_block_hash: BitcoinBlockHash::from([3; 32]),
+            deployer: deployer.clone(),
+        };
         let reject = RejectExpiredWithdrawal { request_id: 9, deployer };
         let calls = [
+            ContractCall::ActivateSettlement(Box::new(activate)),
             ContractCall::Settle(Box::new(settle)),
             ContractCall::RejectExpiredWithdrawal(Box::new(reject)),
         ];

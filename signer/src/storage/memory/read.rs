@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use sbtc::signer_utxo_keys::BitcoinSignerKeySet;
 use sha2::{Digest as _, Sha256};
 
 use crate::{
@@ -25,7 +24,7 @@ fn signer_utxo_key_sets(store: &Store) -> BTreeMap<bitcoin::ScriptBuf, SignerUtx
     store
         .signer_key_sets
         .values()
-        .filter_map(|(_, stored_key_set)| {
+        .map(|(_, stored_key_set)| {
             let key_set = match stored_key_set.key_set_id {
                 model::KeySetId::V1(public_key) => SignerUtxoKeySet::V1(public_key.into()),
                 model::KeySetId::V2(_) => {
@@ -35,29 +34,13 @@ fn signer_utxo_key_sets(store: &Store) -> BTreeMap<bitcoin::ScriptBuf, SignerUtx
                         stored_key_set.signatures_required,
                     ))
                 }
-                model::KeySetId::V3(_) => {
-                    SignerUtxoKeySet::V3(stored_key_set.bitcoin_signer_key_set().ok()??)
-                }
             };
-            Some((stored_key_set.script_pubkey.clone().into(), key_set))
+            (stored_key_set.script_pubkey.clone().into(), key_set)
         })
         .collect()
 }
 
 impl DbRead for SharedStore {
-    async fn get_signer_utxo_key_set(
-        &self,
-        key_set_id: &model::KeySetId,
-    ) -> Result<Option<BitcoinSignerKeySet>, Error> {
-        let store = self.lock().await;
-        store
-            .signer_key_sets
-            .get(key_set_id)
-            .map(|(_, row)| row.bitcoin_signer_key_set())
-            .transpose()
-            .map(|result| result.flatten())
-    }
-
     async fn get_canonical_sweep_spending(
         &self,
         chain_tip: &model::BitcoinBlockHash,
@@ -98,6 +81,13 @@ impl DbRead for SharedStore {
                     .get(&reference.block_hash)
                     .map(|block| (block.block_height, reference.txid))
             }))
+    }
+    async fn get_first_settlement_sweep(
+        &self,
+        _chain_tip: &model::BitcoinBlockHash,
+        _min_height: BitcoinBlockHeight,
+    ) -> Result<Option<model::FirstSettlementSweep>, Error> {
+        unimplemented!()
     }
     async fn get_bitcoin_block(
         &self,
@@ -990,13 +980,6 @@ impl DbRead for SharedStore {
 }
 
 impl DbRead for InMemoryTransaction {
-    async fn get_signer_utxo_key_set(
-        &self,
-        key_set_id: &model::KeySetId,
-    ) -> Result<Option<BitcoinSignerKeySet>, Error> {
-        self.store.get_signer_utxo_key_set(key_set_id).await
-    }
-
     async fn get_canonical_sweep_spending(
         &self,
         chain_tip: &model::BitcoinBlockHash,
@@ -1005,6 +988,15 @@ impl DbRead for InMemoryTransaction {
     ) -> Result<Option<model::BitcoinTxRef>, Error> {
         self.store
             .get_canonical_sweep_spending(chain_tip, min_height, prevout)
+            .await
+    }
+    async fn get_first_settlement_sweep(
+        &self,
+        chain_tip: &model::BitcoinBlockHash,
+        min_height: BitcoinBlockHeight,
+    ) -> Result<Option<model::FirstSettlementSweep>, Error> {
+        self.store
+            .get_first_settlement_sweep(chain_tip, min_height)
             .await
     }
     async fn get_bitcoin_block(

@@ -47,24 +47,23 @@ use crate::MAX_KEYS;
 use crate::ROTATION_READINESS_MARGIN;
 use crate::WITHDRAWAL_BLOCKS_EXPIRY;
 use crate::bitcoin::BitcoinInteract as _;
+use crate::bitcoin::op_return::OpReturnVersion;
 use crate::bitcoin::utxo::FeeAssessmentError;
 use crate::bitcoin::validation::WithdrawalRequestStatus;
+use crate::config::SignerConfig;
 use crate::context::Context;
 use crate::error::Error;
 use crate::keys::PublicKey;
 use crate::rotation_readiness::num_ready_signers;
-use crate::rotation_readiness::num_ready_signers_for;
-use crate::signer_utxo_keys::registry_private_key;
 use crate::stacks::api::AccountInfo;
 use crate::stacks::api::SignerSetInfo;
+use crate::stacks::settlement::ActivateSettlement;
 use crate::stacks::settlement::RejectExpiredWithdrawal;
-use crate::stacks::settlement::SetSignersUtxo;
 use crate::stacks::settlement::SettleCall;
 use crate::stacks::settlement::SettlementContractDeploy;
-use crate::stacks::settlement::UpdateProtocolContract;
-use crate::stacks::settlement::settlement_rotates_keys;
+use crate::stacks::settlement::find_swept_deposit;
 use crate::stacks::wallet::SignerWallet;
-use crate::storage::DbRead;
+use crate::storage::DbRead as _;
 use crate::storage::model::BitcoinBlockHash;
 use crate::storage::model::BitcoinBlockHeight;
 use crate::storage::model::BitcoinBlockRef;
@@ -326,30 +325,17 @@ impl StxTransferV1 {
             return Err(error(StxTransferErrorMsg::OriginIsRecipient));
         }
         let origin_wallet = self.load_origin_wallet(ctx).await?;
-        let bootstrap_origin = origin_wallet.public_keys().contains(&config.public_key());
-        if !bootstrap_origin {
-            let chain_tip = ctx
-                .state()
-                .bitcoin_chain_tip()
-                .ok_or_else(|| error(StxTransferErrorMsg::NotInOriginSignerSet))?;
-            let is_member = |key: &PublicKey| origin_wallet.public_keys().contains(key);
-            let own_key =
-                registry_private_key(ctx, config.private_key, chain_tip.block_height, is_member)
-                    .await;
-            if own_key.is_err() {
-                return Err(error(StxTransferErrorMsg::NotInOriginSignerSet));
-            }
+        if !origin_wallet.public_keys().contains(&config.public_key()) {
+            return Err(error(StxTransferErrorMsg::NotInOriginSignerSet));
         }
-        // For bootstrap wallets, check which original signers remain reachable.
-        // Old epoch keys are not network keys, so the signing round checks
-        // their availability.
+        // Only registry signers that we can reach will sign.
         let current_signer_set = ctx.state().current_signer_set();
         let reachable = origin_wallet
             .public_keys()
             .intersection(current_wallet.public_keys())
             .filter(|key| current_signer_set.is_signer(key))
             .count();
-        if bootstrap_origin && reachable < usize::from(origin_wallet.signatures_required()) {
+        if reachable < usize::from(origin_wallet.signatures_required()) {
             return Err(error(StxTransferErrorMsg::ThresholdNotReachable));
         }
 
@@ -438,12 +424,9 @@ pub enum ContractCall {
     /// Call the `rotate-keys-wrapper` function in the
     /// `sbtc-bootstrap-signers` smart contract.
     RotateKeysV1(Box<RotateKeysV1>),
-    /// Call the `set-signers-utxo` function in the `sbtc-settlement` smart
+    /// Call the `activate` function in the `sbtc-settlement` smart
     /// contract.
-    SetSignersUtxo(Box<SetSignersUtxo>),
-    /// Call the `update-protocol-contract-wrapper` function in the
-    /// `sbtc-bootstrap-signers` smart contract.
-    UpdateProtocolContract(Box<UpdateProtocolContract>),
+    ActivateSettlement(Box<ActivateSettlement>),
     /// Call the `settle` function in the `sbtc-settlement` smart contract.
     Settle(Box<SettleCall>),
     /// Call the `reject` function in the `sbtc-settlement` smart
@@ -461,8 +444,7 @@ impl AsTxPayload for ContractCall {
             ContractCall::CompleteDepositV1(contract) => contract.tx_payload(),
             ContractCall::RejectWithdrawalV1(contract) => contract.tx_payload(),
             ContractCall::RotateKeysV1(contract) => contract.tx_payload(),
-            ContractCall::SetSignersUtxo(contract) => contract.tx_payload(),
-            ContractCall::UpdateProtocolContract(contract) => contract.tx_payload(),
+            ContractCall::ActivateSettlement(contract) => contract.tx_payload(),
             ContractCall::Settle(contract) => contract.tx_payload(),
             ContractCall::RejectExpiredWithdrawal(contract) => contract.tx_payload(),
             ContractCall::SettlementRotateKeys(contract) => contract.tx_payload(),
@@ -482,10 +464,7 @@ impl AsTxPayload for ContractCall {
             ContractCall::RotateKeysV1(contract) => {
                 AsContractCall::post_conditions(contract.deref())
             }
-            ContractCall::SetSignersUtxo(contract) => {
-                AsContractCall::post_conditions(contract.deref())
-            }
-            ContractCall::UpdateProtocolContract(contract) => {
+            ContractCall::ActivateSettlement(contract) => {
                 AsContractCall::post_conditions(contract.deref())
             }
             ContractCall::Settle(contract) => AsContractCall::post_conditions(contract.deref()),
@@ -573,8 +552,8 @@ impl AsContractCall for CompleteDepositV1 {
     ///
     ///  1. That the smart contract deployer matches the deployer in our
     ///     context.
-    ///  2. That the signer has a record of the deposit request in its list
-    ///     of deposit requests.
+    ///  2. That the signer has the deposit request in its database, or gets
+    ///     it from Emily and the deposit's output commits to it.
     ///  3. That the signer sweep transaction is on the canonical bitcoin
     ///     blockchain.
     ///  4. That the sweep transaction uses the indicated deposit outpoint
@@ -614,10 +593,9 @@ impl AsContractCall for CompleteDepositV1 {
         }
 
         // Covers points 3-4 & 9
-        let fee = self.validate_sweep_tx(ctx, req_ctx).await?;
-        let db = ctx.get_storage();
+        let (fee, tx_out) = self.validate_sweep_tx(ctx, req_ctx).await?;
         // Covers points 1-2 & 5-8
-        self.validate_vars(&db, req_ctx, fee).await
+        self.validate_vars(ctx, req_ctx, fee, &tx_out).await
     }
 }
 
@@ -629,8 +607,8 @@ impl CompleteDepositV1 {
     /// docs of [`CompleteDepositV1::validate`]):
     /// 1. That the smart contract deployer matches the deployer in our
     ///    context.
-    /// 2. That the signer has a record of the deposit request in its list
-    ///    of deposit requests.
+    /// 2. That the signer has the deposit request in its database, or gets
+    ///    it from Emily and the deposit's output commits to it.
     /// 5. That the recipients in the transaction matches that of the
     ///    deposit request.
     /// 6. That the amount to mint is above the dust amount.
@@ -638,27 +616,32 @@ impl CompleteDepositV1 {
     /// 8. That the fee is less than the specified max-fee.
     ///
     /// The `fee` input variable is our calculation of the assessed fee for
-    /// the deposit.
-    async fn validate_vars<S>(&self, db: &S, req_ctx: &ReqContext, fee: Amount) -> Result<(), Error>
+    /// the deposit, and `tx_out` is the deposit's output.
+    async fn validate_vars<C>(
+        &self,
+        ctx: &C,
+        req_ctx: &ReqContext,
+        fee: Amount,
+        tx_out: &TxOut,
+    ) -> Result<(), Error>
     where
-        S: DbRead + Send + Sync,
+        C: Context + Send + Sync,
     {
         // 1. That the smart contract deployer matches the deployer in our
         //    context.
         if self.deployer != req_ctx.deployer {
             return Err(DepositErrorMsg::DeployerMismatch.into_error(req_ctx, self));
         }
-        // 2. Check that the signer has a record of the deposit request
-        //    from our list of deposit requests.
-        let txid = self.outpoint.txid.into();
-        let output_index = self.outpoint.vout;
-        let Some(deposit_request) = db.get_deposit_request(&txid, output_index).await? else {
+        // 2. Check that the signer has the deposit request, or can get it
+        //    from Emily and verify it.
+        let request = find_swept_deposit(ctx, self.outpoint, tx_out).await?;
+        let Some(deposit_request) = request else {
             return Err(DepositErrorMsg::RequestMissing.into_error(req_ctx, self));
         };
 
         // 5. Check that the recipients in the transaction matches that of
         //    the deposit request.
-        if &self.recipient != deposit_request.recipient.deref() {
+        if self.recipient != deposit_request.recipient {
             return Err(DepositErrorMsg::RecipientMismatch.into_error(req_ctx, self));
         }
         // 6. Check that the amount to mint is above the dust amount
@@ -691,7 +674,14 @@ impl CompleteDepositV1 {
     ///    outpoint as an input.
     /// 9. That the first input into the sweep transaction is the signers'
     ///    UTXO.
-    async fn validate_sweep_tx<C>(&self, ctx: &C, req_ctx: &ReqContext) -> Result<Amount, Error>
+    ///
+    /// It returns the fee assessed for the deposit and the deposit's
+    /// output.
+    async fn validate_sweep_tx<C>(
+        &self,
+        ctx: &C,
+        req_ctx: &ReqContext,
+    ) -> Result<(Amount, TxOut), Error>
     where
         C: Context + Send + Sync,
     {
@@ -719,6 +709,9 @@ impl CompleteDepositV1 {
             .await?;
         if !in_canonical_bitcoin_blockchain {
             return Err(DepositErrorMsg::SweepTransactionReorged.into_error(req_ctx, self));
+        }
+        if OpReturnVersion::from_tx(&sweep_tx.tx).is_some_and(|v| v.commits_to_settlement()) {
+            return Err(DepositErrorMsg::SettlementSweep.into_error(req_ctx, self));
         }
         // 4. Check that the sweep transaction uses the indicated deposit
         //    outpoint as an input. Fee assessment also distinguishes a missing
@@ -754,7 +747,22 @@ impl CompleteDepositV1 {
             return Err(DepositErrorMsg::InvalidSweep.into_error(req_ctx, self));
         }
 
-        Ok(assessed_fee)
+        // There is a `vin` entry for each input, in the same order, and we
+        // know that one of the inputs spends the deposit.
+        let tx_out = sweep_tx
+            .tx
+            .input
+            .iter()
+            .zip(&sweep_tx.vin)
+            .find(|(input, _)| input.previous_output == self.outpoint)
+            .and_then(|(_, vin)| vin.prevout.as_ref())
+            .map(|prevout| TxOut {
+                value: prevout.value,
+                script_pubkey: prevout.script_pubkey.script.clone(),
+            })
+            .ok_or_else(|| Error::BitcoinTxMissingFields(sweep_tx.compute_txid()))?;
+
+        Ok((assessed_fee, tx_out))
     }
 }
 
@@ -819,10 +827,12 @@ pub enum DepositErrorMsg {
     /// records.
     #[error("recipient did not match the recipient in our deposit request")]
     RecipientMismatch,
-    /// We do not have a record of the deposit request in our list of
-    /// pending and accepted deposit requests.
-    #[error("no record of deposit request in pending and accepted deposit requests")]
+    /// Neither we nor Emily have a record of the deposit request.
+    #[error("no record of the deposit request in our database or in emily")]
     RequestMissing,
+    /// The sweep is a settlement sweep, which `sbtc-settlement` settles.
+    #[error("the sweep must be settled through sbtc-settlement")]
+    SettlementSweep,
     /// The sweep transaction that included the deposit request is missing
     /// from our records.
     #[error("sweep transaction not found")]
@@ -1078,6 +1088,9 @@ impl AcceptWithdrawalV1 {
         if !in_canonical_bitcoin_blockchain {
             return Err(WithdrawalErrorMsg::SweepTransactionReorged.into_error(req_ctx, self));
         }
+        if OpReturnVersion::from_tx(&sweep_tx.tx).is_some_and(|v| v.commits_to_settlement()) {
+            return Err(WithdrawalErrorMsg::SettlementSweep.into_error(req_ctx, self));
+        }
         // 4. That the sweep transaction has the UTXO indicated by the
         //    outpoint. Fee assessment also distinguishes an invalid output
         //    index from missing RPC fee data or an invalid sweep OP_RETURN.
@@ -1217,6 +1230,9 @@ pub enum WithdrawalErrorMsg {
     /// pending and accepted withdrawal requests.
     #[error("no record of withdrawal request in pending and accepted withdrawal requests")]
     RequestMissing,
+    /// The sweep is a settlement sweep, which `sbtc-settlement` settles.
+    #[error("the sweep must be settled through sbtc-settlement")]
+    SettlementSweep,
     /// The sweep transaction that included the withdrawal request is missing
     /// from our records.
     #[error("sweep transaction for withdrawal request not found")]
@@ -1608,7 +1624,7 @@ impl AsContractCall for RotateKeysV1 {
         }
 
         // 2. That rotations do not go through sbtc-settlement yet.
-        if settlement_rotates_keys(ctx, req_ctx.chain_tip.block_height).await? {
+        if ctx.state().settlement_active() {
             return Err(RotateKeysErrorMsg::SettlementRotatesKeys.into_error(req_ctx, self));
         }
 
@@ -1693,8 +1709,8 @@ impl AsContractCall for RotateKeysV1 {
     }
 }
 
-/// The `rotate-keys` call of `sbtc-settlement`, which rotates the
-/// registry to the signers' epoch keys.
+/// The `rotate-keys` call of `sbtc-settlement`, which replaces
+/// `rotate-keys-wrapper` once `sbtc-settlement` holds the governance role.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct SettlementRotateKeys {
     /// The new signer set.
@@ -1706,61 +1722,25 @@ pub struct SettlementRotateKeys {
 }
 
 impl SettlementRotateKeys {
-    /// Return the rotation due at `chain_tip`, or `None` when no rotation
-    /// is due or not every signer has announced its key.
-    ///
-    /// The new set is the epoch keys of every signer in the configured
-    /// signer set for the epoch at `chain_tip`, with the configured
-    /// threshold. So the set changes only when every signer agrees on it.
-    /// A rotation is due when the registry does not hold that set, either
-    /// because the epoch is new or because the configured set changed.
-    pub async fn load<C>(ctx: &C, chain_tip: BitcoinBlockHeight) -> Result<Option<Self>, Error>
-    where
-        C: Context,
-    {
-        let config = &ctx.config().signer;
-        let state = ctx.state();
-        let registry = state
-            .registry_signer_set_info()
-            .ok_or(Error::NoKeyRotationEvent)?;
-        let pox = ctx.get_stacks_client().get_pox_info().await?;
-        let Some(epoch) = pox.key_epoch_at_tip(chain_tip) else {
-            return Ok(None);
-        };
-        let Some(new_keys) = state.epoch_keys(epoch, &config.bootstrap_signing_set) else {
-            return Ok(None);
-        };
-        let rotation = Self {
-            new_keys,
+    /// The rotation to the configured signer set and threshold.
+    pub fn new(config: &SignerConfig) -> Self {
+        Self {
+            new_keys: config.bootstrap_signing_set.clone(),
             signatures_required: config.bootstrap_signatures_required,
             deployer: config.settlement_deployer(),
-        };
-        Ok(
-            (!registry.matches(&rotation.new_keys, rotation.signatures_required))
-                .then_some(rotation),
-        )
+        }
     }
 
-    /// Return the number of signers, us included, whose recent readiness
-    /// names our configured signer set and threshold. Every signer must
-    /// be ready before a rotation.
-    pub async fn num_ready_signers<C>(
-        &self,
-        ctx: &C,
-        chain_tip: &BitcoinBlockRef,
-    ) -> Result<usize, Error>
-    where
-        C: Context,
-    {
-        let Some(key_set_id) = ctx.state().configured_key_set_id() else {
-            return Ok(0);
-        };
-        num_ready_signers_for(ctx, chain_tip, key_set_id).await
+    /// Return whether the registry already holds this signer set and
+    /// threshold.
+    pub fn matches_registry(&self, registry: Option<&SignerSetInfo>) -> bool {
+        registry.is_some_and(|info| info.matches(&self.new_keys, self.signatures_required))
     }
 
-    /// The number of ready signers needed before rotating: all of them.
+    /// Require the threshold plus [`ROTATION_READINESS_MARGIN`] ready
+    /// members, capped by the new set's size.
     pub fn num_ready_signers_required(&self) -> usize {
-        self.new_keys.len()
+        num_ready_signers_required(self.signatures_required, self.new_keys.len())
     }
 }
 
@@ -1794,28 +1774,29 @@ impl AsContractCall for SettlementRotateKeys {
     ///
     /// 1. The call is to the configured `sbtc-settlement`.
     /// 2. Rotations go through `sbtc-settlement`.
-    /// 3. A rotation is due and its keys and threshold are the ones we
-    ///    compute from the epoch key announcements.
-    /// 4. Every signer in the new set has sent recent readiness for our
-    ///    configured signer set and threshold.
+    /// 3. The keys and threshold are the configured ones.
+    /// 4. The registry does not already hold them.
+    /// 5. Enough members of the new set have sent recent readiness
+    ///    messages for our configured key set.
     async fn validate<C>(&self, ctx: &C, req_ctx: &ReqContext) -> Result<(), Error>
     where
         C: Context + Send + Sync,
     {
-        let chain_tip = req_ctx.chain_tip.block_height;
-        if self.deployer != ctx.config().signer.settlement_deployer() {
+        let config = &ctx.config().signer;
+        if self.deployer != config.settlement_deployer() {
             return Err(Error::UnexpectedSettlementDeployer(self.deployer.clone()));
         }
-        if !settlement_rotates_keys(ctx, chain_tip).await? {
-            return Err(Error::SignerKeyRotationInactive);
+        if !ctx.state().settlement_active() {
+            return Err(Error::SettlementNotInitialized);
         }
-        let expected = Self::load(ctx, chain_tip)
-            .await?
-            .ok_or(Error::SettlementRotationNotDue)?;
-        if *self != expected {
+        if *self != Self::new(config) {
             return Err(Error::UnexpectedSettlementRotation(Box::new(self.clone())));
         }
-        let num_ready = self.num_ready_signers(ctx, &req_ctx.chain_tip).await?;
+        let registry = ctx.state().registry_signer_set_info();
+        if self.matches_registry(registry.as_ref()) {
+            return Err(Error::SettlementRegistryUpToDate);
+        }
+        let num_ready = num_ready_signers(ctx, &req_ctx.chain_tip).await?;
         let num_required = self.num_ready_signers_required();
         if num_ready < num_required {
             return Err(Error::SettlementRotationNotReady { num_ready, num_required });
@@ -1927,16 +1908,16 @@ pub enum SmartContract {
     /// sbtc-token contract.
     SbtcBootstrapSigners,
     /// The sbtc-bitcoin contract, for parsing and verifying Bitcoin data.
-    /// The signers deploy it at the hand-off, from their wallet.
+    /// The signers deploy it and the contracts below from their wallet.
     SbtcBitcoin,
     /// The sbtc-settlement-deposit contract, which takes the deposit role
-    /// at the hand-off.
+    /// when `sbtc-settlement` is activated.
     SbtcSettlementDeposit,
     /// The sbtc-settlement-withdrawal contract, which takes the
-    /// withdrawal role at the hand-off.
+    /// withdrawal role when `sbtc-settlement` is activated.
     SbtcSettlementWithdrawal,
     /// The sbtc-settlement contract, which settles sweeps through the two
-    /// contracts above and takes the governance role at the hand-off.
+    /// contracts above and takes the governance role when it is activated.
     SbtcSettlement,
 }
 

@@ -2583,37 +2583,6 @@ export const contracts = {
           bigint
         >
       >,
-      expiryHeight: {
-        name: "expiry-height",
-        access: "private",
-        args: [
-          {
-            name: "sweep-package",
-            type: {
-              tuple: [
-                { name: "count", type: "uint128" },
-                { name: "position", type: "uint128" },
-                { name: "root-height", type: "uint128" },
-              ],
-            },
-          },
-          { name: "utxo-height", type: "uint128" },
-        ],
-        outputs: { type: "uint128" },
-      } as TypedAbiFunction<
-        [
-          sweepPackage: TypedAbiArg<
-            {
-              count: number | bigint;
-              position: number | bigint;
-              rootHeight: number | bigint;
-            },
-            "sweepPackage"
-          >,
-          utxoHeight: TypedAbiArg<number | bigint, "utxoHeight">,
-        ],
-        bigint
-      >,
       printDeposit: {
         name: "print-deposit",
         access: "private",
@@ -2892,6 +2861,72 @@ export const contracts = {
         ],
         Response<string, bigint>
       >,
+      storeSignersUtxo: {
+        name: "store-signers-utxo",
+        access: "private",
+        args: [
+          {
+            name: "utxo",
+            type: {
+              tuple: [
+                { name: "amount", type: "uint128" },
+                { name: "height", type: "uint128" },
+                { name: "txid", type: { buffer: { length: 32 } } },
+                { name: "vout", type: "uint128" },
+              ],
+            },
+          },
+        ],
+        outputs: { type: { response: { ok: "bool", error: "none" } } },
+      } as TypedAbiFunction<
+        [
+          utxo: TypedAbiArg<
+            {
+              amount: number | bigint;
+              height: number | bigint;
+              txid: Uint8Array;
+              vout: number | bigint;
+            },
+            "utxo"
+          >,
+        ],
+        Response<boolean, null>
+      >,
+      activate: {
+        name: "activate",
+        access: "public",
+        args: [
+          {
+            name: "utxo",
+            type: {
+              tuple: [
+                { name: "amount", type: "uint128" },
+                { name: "height", type: "uint128" },
+                { name: "txid", type: { buffer: { length: 32 } } },
+                { name: "vout", type: "uint128" },
+              ],
+            },
+          },
+          { name: "sweep-height", type: "uint128" },
+          { name: "burn-hash", type: { buffer: { length: 32 } } },
+        ],
+        outputs: { type: { response: { ok: "bool", error: "uint128" } } },
+      } as TypedAbiFunction<
+        [
+          utxo: TypedAbiArg<
+            {
+              amount: number | bigint;
+              height: number | bigint;
+              txid: Uint8Array;
+              vout: number | bigint;
+            },
+            "utxo"
+          >,
+          sweepHeight: TypedAbiArg<number | bigint, "sweepHeight">,
+          burnHash: TypedAbiArg<Uint8Array, "burnHash">,
+        ],
+        Response<boolean, bigint>
+      >,
       reject: {
         name: "reject",
         access: "public",
@@ -3082,8 +3117,8 @@ export const contracts = {
         name: "get-expiry-height",
         access: "read_only",
         args: [],
-        outputs: { type: { optional: "uint128" } },
-      } as TypedAbiFunction<[], bigint | null>,
+        outputs: { type: "uint128" },
+      } as TypedAbiFunction<[], bigint>,
       getKeySet: {
         name: "get-key-set",
         access: "read_only",
@@ -3116,27 +3151,6 @@ export const contracts = {
         args: [],
         outputs: { type: "uint128" },
       } as TypedAbiFunction<[], bigint>,
-      getPackage: {
-        name: "get-package",
-        access: "read_only",
-        args: [],
-        outputs: {
-          type: {
-            tuple: [
-              { name: "count", type: "uint128" },
-              { name: "position", type: "uint128" },
-              { name: "root-height", type: "uint128" },
-            ],
-          },
-        },
-      } as TypedAbiFunction<
-        [],
-        {
-          count: bigint;
-          position: bigint;
-          rootHeight: bigint;
-        }
-      >,
       getSignersUtxo: {
         name: "get-signers-utxo",
         access: "read_only",
@@ -3172,24 +3186,10 @@ export const contracts = {
         name: "read-commitment-script",
         access: "read_only",
         args: [{ name: "script", type: { buffer: { length: 128 } } }],
-        outputs: {
-          type: {
-            optional: {
-              tuple: [
-                { name: "commitment", type: { buffer: { length: 128 } } },
-                { name: "count", type: "uint128" },
-                { name: "position", type: "uint128" },
-              ],
-            },
-          },
-        },
+        outputs: { type: { optional: { buffer: { length: 128 } } } },
       } as TypedAbiFunction<
         [script: TypedAbiArg<Uint8Array, "script">],
-        {
-          commitment: Uint8Array;
-          count: bigint;
-          position: bigint;
-        } | null
+        Uint8Array | null
       >,
       settlementCommitment: {
         name: "settlement-commitment",
@@ -3282,6 +3282,16 @@ export const contracts = {
         },
         access: "constant",
       } as TypedAbiVariable<Uint8Array>,
+      ERR_ALREADY_ACTIVATED: {
+        name: "ERR_ALREADY_ACTIVATED",
+        type: {
+          response: {
+            ok: "none",
+            error: "uint128",
+          },
+        },
+        access: "constant",
+      } as TypedAbiVariable<Response<null, bigint>>,
       ERR_BURN_HASH: {
         name: "ERR_BURN_HASH",
         type: {
@@ -3362,6 +3372,16 @@ export const contracts = {
         },
         access: "constant",
       } as TypedAbiVariable<Response<null, bigint>>,
+      ERR_SWEEP_BLOCK: {
+        name: "ERR_SWEEP_BLOCK",
+        type: {
+          response: {
+            ok: "none",
+            error: "uint128",
+          },
+        },
+        access: "constant",
+      } as TypedAbiVariable<Response<null, bigint>>,
       ERR_UNAUTHORIZED: {
         name: "ERR_UNAUTHORIZED",
         type: {
@@ -3372,6 +3392,15 @@ export const contracts = {
         },
         access: "constant",
       } as TypedAbiVariable<Response<null, bigint>>,
+      GOVERNANCE_ROLE: {
+        name: "GOVERNANCE_ROLE",
+        type: {
+          buffer: {
+            length: 1,
+          },
+        },
+        access: "constant",
+      } as TypedAbiVariable<Uint8Array>,
       INDEXES: {
         name: "INDEXES",
         type: {
@@ -3405,35 +3434,16 @@ export const contracts = {
         },
         access: "constant",
       } as TypedAbiVariable<Uint8Array>,
+      expiryHeight: {
+        name: "expiry-height",
+        type: "uint128",
+        access: "variable",
+      } as TypedAbiVariable<bigint>,
       keySetCount: {
         name: "key-set-count",
         type: "uint128",
         access: "variable",
       } as TypedAbiVariable<bigint>,
-      lastPackage: {
-        name: "last-package",
-        type: {
-          tuple: [
-            {
-              name: "count",
-              type: "uint128",
-            },
-            {
-              name: "position",
-              type: "uint128",
-            },
-            {
-              name: "root-height",
-              type: "uint128",
-            },
-          ],
-        },
-        access: "variable",
-      } as TypedAbiVariable<{
-        count: bigint;
-        position: bigint;
-        rootHeight: bigint;
-      }>,
       signersUtxo: {
         name: "signers-utxo",
         type: {
@@ -3473,6 +3483,10 @@ export const contracts = {
     constants: {
       COMMITMENT_VERSION: Uint8Array.from([3]),
       DEPOSIT_ROLE: Uint8Array.from([1]),
+      ERR_ALREADY_ACTIVATED: {
+        isOk: false,
+        value: 709n,
+      },
       ERR_BURN_HASH: {
         isOk: false,
         value: 707n,
@@ -3505,10 +3519,15 @@ export const contracts = {
         isOk: false,
         value: 708n,
       },
+      ERR_SWEEP_BLOCK: {
+        isOk: false,
+        value: 710n,
+      },
       ERR_UNAUTHORIZED: {
         isOk: false,
         value: 700n,
       },
+      GOVERNANCE_ROLE: Uint8Array.from([0]),
       INDEXES: [
         0n,
         1n,
@@ -3631,12 +3650,8 @@ export const contracts = {
         Uint8Array.from([96]),
       ],
       WITHDRAWAL_ROLE: Uint8Array.from([2]),
+      expiryHeight: 0n,
       keySetCount: 0n,
-      lastPackage: {
-        count: 1n,
-        position: 0n,
-        rootHeight: 0n,
-      },
       signersUtxo: null,
     },
     non_fungible_tokens: [],
@@ -4283,31 +4298,17 @@ export const contracts = {
           bigint
         >
       >,
-      addBlockedRecipient: {
-        name: "add-blocked-recipient",
+      addBlockedScript: {
+        name: "add-blocked-script",
         access: "private",
         args: [
-          {
-            name: "recipient",
-            type: {
-              tuple: [
-                { name: "hashbytes", type: { buffer: { length: 32 } } },
-                { name: "version", type: { buffer: { length: 1 } } },
-              ],
-            },
-          },
+          { name: "script", type: { buffer: { length: 34 } } },
           { name: "done", type: "bool" },
         ],
         outputs: { type: "bool" },
       } as TypedAbiFunction<
         [
-          recipient: TypedAbiArg<
-            {
-              hashbytes: Uint8Array;
-              version: Uint8Array;
-            },
-            "recipient"
-          >,
+          script: TypedAbiArg<Uint8Array, "script">,
           done: TypedAbiArg<boolean, "done">,
         ],
         boolean
@@ -4323,30 +4324,12 @@ export const contracts = {
               tuple: [
                 {
                   name: "node",
-                  type: {
-                    optional: {
-                      tuple: [
-                        { name: "hashbytes", type: { buffer: { length: 32 } } },
-                        { name: "version", type: { buffer: { length: 1 } } },
-                      ],
-                    },
-                  },
+                  type: { optional: { buffer: { length: 34 } } },
                 },
                 {
-                  name: "recipients",
+                  name: "scripts",
                   type: {
-                    list: {
-                      type: {
-                        tuple: [
-                          {
-                            name: "hashbytes",
-                            type: { buffer: { length: 32 } },
-                          },
-                          { name: "version", type: { buffer: { length: 1 } } },
-                        ],
-                      },
-                      length: 100,
-                    },
+                    list: { type: { buffer: { length: 34 } }, length: 100 },
                   },
                 },
               ],
@@ -4356,29 +4339,11 @@ export const contracts = {
         outputs: {
           type: {
             tuple: [
+              { name: "node", type: { optional: { buffer: { length: 34 } } } },
               {
-                name: "node",
+                name: "scripts",
                 type: {
-                  optional: {
-                    tuple: [
-                      { name: "hashbytes", type: { buffer: { length: 32 } } },
-                      { name: "version", type: { buffer: { length: 1 } } },
-                    ],
-                  },
-                },
-              },
-              {
-                name: "recipients",
-                type: {
-                  list: {
-                    type: {
-                      tuple: [
-                        { name: "hashbytes", type: { buffer: { length: 32 } } },
-                        { name: "version", type: { buffer: { length: 1 } } },
-                      ],
-                    },
-                    length: 100,
-                  },
+                  list: { type: { buffer: { length: 34 } }, length: 100 },
                 },
               },
             ],
@@ -4389,27 +4354,15 @@ export const contracts = {
           tick_: TypedAbiArg<boolean, "tick_">,
           page: TypedAbiArg<
             {
-              node: {
-                hashbytes: Uint8Array;
-                version: Uint8Array;
-              } | null;
-              recipients: {
-                hashbytes: Uint8Array;
-                version: Uint8Array;
-              }[];
+              node: Uint8Array | null;
+              scripts: Uint8Array[];
             },
             "page"
           >,
         ],
         {
-          node: {
-            hashbytes: Uint8Array;
-            version: Uint8Array;
-          } | null;
-          recipients: {
-            hashbytes: Uint8Array;
-            version: Uint8Array;
-          }[];
+          node: Uint8Array | null;
+          scripts: Uint8Array[];
         }
       >,
       checkCaller: {
@@ -4753,31 +4706,17 @@ export const contracts = {
           }[];
         }
       >,
-      removeBlockedRecipient: {
-        name: "remove-blocked-recipient",
+      removeBlockedScript: {
+        name: "remove-blocked-script",
         access: "private",
         args: [
-          {
-            name: "recipient",
-            type: {
-              tuple: [
-                { name: "hashbytes", type: { buffer: { length: 32 } } },
-                { name: "version", type: { buffer: { length: 1 } } },
-              ],
-            },
-          },
+          { name: "script", type: { buffer: { length: 34 } } },
           { name: "done", type: "bool" },
         ],
         outputs: { type: "bool" },
       } as TypedAbiFunction<
         [
-          recipient: TypedAbiArg<
-            {
-              hashbytes: Uint8Array;
-              version: Uint8Array;
-            },
-            "recipient"
-          >,
+          script: TypedAbiArg<Uint8Array, "script">,
           done: TypedAbiArg<boolean, "done">,
         ],
         boolean
@@ -5003,6 +4942,37 @@ export const contracts = {
         ],
         Response<boolean, bigint>
       >,
+      validatedRecipientScript: {
+        name: "validated-recipient-script",
+        access: "private",
+        args: [
+          {
+            name: "recipient",
+            type: {
+              tuple: [
+                { name: "hashbytes", type: { buffer: { length: 32 } } },
+                { name: "version", type: { buffer: { length: 1 } } },
+              ],
+            },
+          },
+        ],
+        outputs: {
+          type: {
+            response: { ok: { buffer: { length: 34 } }, error: "uint128" },
+          },
+        },
+      } as TypedAbiFunction<
+        [
+          recipient: TypedAbiArg<
+            {
+              hashbytes: Uint8Array;
+              version: Uint8Array;
+            },
+            "recipient"
+          >,
+        ],
+        Response<Uint8Array, bigint>
+      >,
       initiateWithdrawalRequest: {
         name: "initiate-withdrawal-request",
         access: "public",
@@ -5149,51 +5119,19 @@ export const contracts = {
         args: [
           {
             name: "additions",
-            type: {
-              list: {
-                type: {
-                  tuple: [
-                    { name: "hashbytes", type: { buffer: { length: 32 } } },
-                    { name: "version", type: { buffer: { length: 1 } } },
-                  ],
-                },
-                length: 1000,
-              },
-            },
+            type: { list: { type: { buffer: { length: 34 } }, length: 1000 } },
           },
           {
             name: "removals",
-            type: {
-              list: {
-                type: {
-                  tuple: [
-                    { name: "hashbytes", type: { buffer: { length: 32 } } },
-                    { name: "version", type: { buffer: { length: 1 } } },
-                  ],
-                },
-                length: 1000,
-              },
-            },
+            type: { list: { type: { buffer: { length: 34 } }, length: 1000 } },
           },
           { name: "bitcoin-height", type: "uint128" },
         ],
         outputs: { type: { response: { ok: "bool", error: "uint128" } } },
       } as TypedAbiFunction<
         [
-          additions: TypedAbiArg<
-            {
-              hashbytes: Uint8Array;
-              version: Uint8Array;
-            }[],
-            "additions"
-          >,
-          removals: TypedAbiArg<
-            {
-              hashbytes: Uint8Array;
-              version: Uint8Array;
-            }[],
-            "removals"
-          >,
+          additions: TypedAbiArg<Uint8Array[], "additions">,
+          removals: TypedAbiArg<Uint8Array[], "removals">,
           bitcoinHeight: TypedAbiArg<number | bigint, "bitcoinHeight">,
         ],
         Response<boolean, bigint>
@@ -5202,17 +5140,7 @@ export const contracts = {
         name: "get-blocked-recipients",
         access: "read_only",
         args: [
-          {
-            name: "cursor",
-            type: {
-              optional: {
-                tuple: [
-                  { name: "hashbytes", type: { buffer: { length: 32 } } },
-                  { name: "version", type: { buffer: { length: 1 } } },
-                ],
-              },
-            },
-          },
+          { name: "cursor", type: { optional: { buffer: { length: 34 } } } },
         ],
         outputs: {
           type: {
@@ -5221,36 +5149,12 @@ export const contracts = {
                 tuple: [
                   {
                     name: "next",
-                    type: {
-                      optional: {
-                        tuple: [
-                          {
-                            name: "hashbytes",
-                            type: { buffer: { length: 32 } },
-                          },
-                          { name: "version", type: { buffer: { length: 1 } } },
-                        ],
-                      },
-                    },
+                    type: { optional: { buffer: { length: 34 } } },
                   },
                   {
-                    name: "recipients",
+                    name: "scripts",
                     type: {
-                      list: {
-                        type: {
-                          tuple: [
-                            {
-                              name: "hashbytes",
-                              type: { buffer: { length: 32 } },
-                            },
-                            {
-                              name: "version",
-                              type: { buffer: { length: 1 } },
-                            },
-                          ],
-                        },
-                        length: 100,
-                      },
+                      list: { type: { buffer: { length: 34 } }, length: 100 },
                     },
                   },
                 ],
@@ -5260,25 +5164,11 @@ export const contracts = {
           },
         },
       } as TypedAbiFunction<
-        [
-          cursor: TypedAbiArg<
-            {
-              hashbytes: Uint8Array;
-              version: Uint8Array;
-            } | null,
-            "cursor"
-          >,
-        ],
+        [cursor: TypedAbiArg<Uint8Array | null, "cursor">],
         Response<
           {
-            next: {
-              hashbytes: Uint8Array;
-              version: Uint8Array;
-            } | null;
-            recipients: {
-              hashbytes: Uint8Array;
-              version: Uint8Array;
-            }[];
+            next: Uint8Array | null;
+            scripts: Uint8Array[];
           },
           null
         >
@@ -5520,52 +5410,18 @@ export const contracts = {
     maps: {
       blockedRecipients: {
         name: "blocked-recipients",
-        key: {
-          tuple: [
-            { name: "hashbytes", type: { buffer: { length: 32 } } },
-            { name: "version", type: { buffer: { length: 1 } } },
-          ],
-        },
+        key: { buffer: { length: 34 } },
         value: {
           tuple: [
-            {
-              name: "next",
-              type: {
-                optional: {
-                  tuple: [
-                    { name: "hashbytes", type: { buffer: { length: 32 } } },
-                    { name: "version", type: { buffer: { length: 1 } } },
-                  ],
-                },
-              },
-            },
-            {
-              name: "prev",
-              type: {
-                optional: {
-                  tuple: [
-                    { name: "hashbytes", type: { buffer: { length: 32 } } },
-                    { name: "version", type: { buffer: { length: 1 } } },
-                  ],
-                },
-              },
-            },
+            { name: "next", type: { optional: { buffer: { length: 34 } } } },
+            { name: "prev", type: { optional: { buffer: { length: 34 } } } },
           ],
         },
       } as TypedAbiMap<
+        Uint8Array,
         {
-          hashbytes: Uint8Array;
-          version: Uint8Array;
-        },
-        {
-          next: {
-            hashbytes: Uint8Array;
-            version: Uint8Array;
-          } | null;
-          prev: {
-            hashbytes: Uint8Array;
-            version: Uint8Array;
-          } | null;
+          next: Uint8Array | null;
+          prev: Uint8Array | null;
         }
       >,
       pendingRequests: {
@@ -5804,60 +5660,24 @@ export const contracts = {
         name: "blocked-recipients-head",
         type: {
           optional: {
-            tuple: [
-              {
-                name: "hashbytes",
-                type: {
-                  buffer: {
-                    length: 32,
-                  },
-                },
-              },
-              {
-                name: "version",
-                type: {
-                  buffer: {
-                    length: 1,
-                  },
-                },
-              },
-            ],
+            buffer: {
+              length: 34,
+            },
           },
         },
         access: "variable",
-      } as TypedAbiVariable<{
-        hashbytes: Uint8Array;
-        version: Uint8Array;
-      } | null>,
+      } as TypedAbiVariable<Uint8Array | null>,
       blockedRecipientsTail: {
         name: "blocked-recipients-tail",
         type: {
           optional: {
-            tuple: [
-              {
-                name: "hashbytes",
-                type: {
-                  buffer: {
-                    length: 32,
-                  },
-                },
-              },
-              {
-                name: "version",
-                type: {
-                  buffer: {
-                    length: 1,
-                  },
-                },
-              },
-            ],
+            buffer: {
+              length: 34,
+            },
           },
         },
         access: "variable",
-      } as TypedAbiVariable<{
-        hashbytes: Uint8Array;
-        version: Uint8Array;
-      } | null>,
+      } as TypedAbiVariable<Uint8Array | null>,
       blocklistBitcoinHeight: {
         name: "blocklist-bitcoin-height",
         type: "uint128",

@@ -10,8 +10,6 @@ use std::sync::{
 
 use bitcoin::Amount;
 use libp2p::PeerId;
-use sbtc::signer_utxo_keys::EpochKeyAnnouncement;
-use sbtc::signer_utxo_keys::KeyEpoch;
 
 use crate::keys::PublicKey;
 use crate::stacks::api::SignerSetInfo;
@@ -30,6 +28,7 @@ pub struct SignerState {
     current_limits: RwLock<SbtcLimits>,
     registry_signing_set_info: RwLock<Option<SignerSetInfo>>,
     sbtc_contracts_deployed: AtomicBool,
+    settlement_contracts_deployed: AtomicBool,
     sbtc_bitcoin_start_height: AtomicU64,
     is_sbtc_bitcoin_start_height_set: AtomicBool,
     // The current bitcoin chain tip. This gets updated at the end of the
@@ -45,10 +44,8 @@ pub struct SignerState {
     configured_key_set_id: Option<sbtc::KeySetId>,
     // Each peer's latest readiness announcement, for any key set.
     rotation_readiness: RwLock<HashMap<PublicKey, ReadinessAnnouncement>>,
-    // Verified epoch keys, by epoch and the announcing signer's network key.
-    epoch_key_announcements: RwLock<HashMap<(KeyEpoch, PublicKey), EpochKeyAnnouncement>>,
-    // The state of sbtc-settlement, once it has a signers' UTXO. Sweeps are
-    // settled through it from then on.
+    // The state of sbtc-settlement, once it is active. The settlement
+    // contracts hold the protocol roles from then on.
     settlement_state: RwLock<Option<SettlementState>>,
     first_screened_request_id: RwLock<Option<u64>>,
 }
@@ -63,67 +60,13 @@ struct ReadinessAnnouncement {
 }
 
 impl SignerState {
-    /// Record a verified epoch key announced by a signer in `signer_set`,
-    /// dropping the keys recorded for other epochs.
-    pub fn record_epoch_key_announcement(
-        &self,
-        signer: PublicKey,
-        announcement: EpochKeyAnnouncement,
-        signer_set: &BTreeSet<PublicKey>,
-    ) {
-        if !signer_set.contains(&signer) {
-            return;
-        }
-        let mut announcements = self
-            .epoch_key_announcements
-            .write()
-            .expect("BUG: Failed to acquire write lock");
-        announcements.retain(|(epoch, _), _| *epoch == announcement.epoch);
-        announcements.insert((announcement.epoch, signer), announcement);
-    }
-
-    /// Return the epoch keys that signers in `signer_set` have announced
-    /// for `epoch`.
-    pub fn announced_epoch_keys(
-        &self,
-        epoch: KeyEpoch,
-        signer_set: &BTreeSet<PublicKey>,
-    ) -> BTreeSet<PublicKey> {
-        signer_set
-            .iter()
-            .filter_map(|signer| self.epoch_key(epoch, *signer))
-            .collect()
-    }
-
-    /// Return the epoch keys of every signer in `signer_set` for `epoch`,
-    /// or `None` until each has announced a distinct key.
-    pub fn epoch_keys(
-        &self,
-        epoch: KeyEpoch,
-        signer_set: &BTreeSet<PublicKey>,
-    ) -> Option<BTreeSet<PublicKey>> {
-        let keys = signer_set
-            .iter()
-            .map(|signer| self.epoch_key(epoch, *signer))
-            .collect::<Option<BTreeSet<_>>>()?;
-        (keys.len() == signer_set.len()).then_some(keys)
-    }
-
-    /// Return the epoch key that `signer` announced for `epoch`.
-    fn epoch_key(&self, epoch: KeyEpoch, signer: PublicKey) -> Option<PublicKey> {
-        let announcements = self.epoch_key_announcements.read().ok()?;
-        let announcement = announcements.get(&(epoch, signer))?;
-        Some(PublicKey::from(announcement.epoch_key))
-    }
-
-    /// Return whether `sbtc-settlement` has a signers' UTXO, after which
-    /// every sweep is a settlement sweep.
+    /// Return whether `sbtc-settlement` is active. The settlement contracts
+    /// hold the deposit, withdrawal and governance roles from then on.
     pub fn settlement_active(&self) -> bool {
         self.settlement_state().is_some()
     }
 
-    /// Return the state of `sbtc-settlement`, `None` until it has a
-    /// signers' UTXO.
+    /// Return the state of `sbtc-settlement`, `None` until it is active.
     pub fn settlement_state(&self) -> Option<SettlementState> {
         self.settlement_state
             .read()
@@ -253,17 +196,6 @@ impl SignerState {
     /// Return the number of peers whose latest announcement names our key
     /// set at each Bitcoin block hash.
     pub fn rotation_readiness_tips(&self) -> HashMap<BitcoinBlockHash, usize> {
-        let Some(key_set_id) = self.configured_key_set_id else {
-            return HashMap::new();
-        };
-        self.rotation_readiness_tips_for(key_set_id)
-    }
-
-    /// Count peers that announced readiness for a specified key set.
-    pub fn rotation_readiness_tips_for(
-        &self,
-        key_set_id: sbtc::KeySetId,
-    ) -> HashMap<BitcoinBlockHash, usize> {
         let announcements = self
             .rotation_readiness
             .read()
@@ -272,7 +204,7 @@ impl SignerState {
         let mut tips = HashMap::new();
         let for_our_key_set = announcements
             .values()
-            .filter(|a| key_set_id == a.key_set_id);
+            .filter(|a| self.configured_key_set_id == Some(a.key_set_id));
 
         for announcement in for_our_key_set {
             *tips.entry(announcement.chain_tip.block_hash).or_default() += 1;
@@ -347,6 +279,17 @@ impl SignerState {
         self.sbtc_contracts_deployed.store(true, Ordering::SeqCst);
     }
 
+    /// Return whether the settlement contracts are deployed.
+    pub fn settlement_contracts_deployed(&self) -> bool {
+        self.settlement_contracts_deployed.load(Ordering::SeqCst)
+    }
+
+    /// Record that the settlement contracts are deployed.
+    pub fn set_settlement_contracts_deployed(&self) {
+        self.settlement_contracts_deployed
+            .store(true, Ordering::SeqCst);
+    }
+
     /// Get the sbtc start height
     pub fn get_sbtc_bitcoin_start_height(&self) -> BitcoinBlockHeight {
         self.sbtc_bitcoin_start_height.load(Ordering::SeqCst).into()
@@ -373,6 +316,7 @@ impl Default for SignerState {
             current_limits: RwLock::new(SbtcLimits::zero()),
             registry_signing_set_info: RwLock::new(None),
             sbtc_contracts_deployed: Default::default(),
+            settlement_contracts_deployed: Default::default(),
             sbtc_bitcoin_start_height: Default::default(),
             is_sbtc_bitcoin_start_height_set: Default::default(),
             // The block hash here is often used as the parent block hash
@@ -382,7 +326,6 @@ impl Default for SignerState {
             withdrawal_finality_height: RwLock::new(None),
             configured_key_set_id: None,
             rotation_readiness: RwLock::new(HashMap::new()),
-            epoch_key_announcements: RwLock::new(HashMap::new()),
             settlement_state: RwLock::new(None),
             first_screened_request_id: RwLock::new(None),
         }
@@ -791,9 +734,6 @@ impl SignerSet {
 mod tests {
     use super::*;
     use rand::rngs::OsRng;
-    use sbtc::signer_utxo_keys::SignerKeySeed;
-    use secp256k1::SECP256K1;
-    use secp256k1::SecretKey;
 
     use crate::keys::PrivateKey;
 
@@ -821,55 +761,6 @@ mod tests {
         assert!(signer_set.is_allowed_peer(&public_key.into()));
         signer_set.remove_signer(&public_key);
         assert!(!signer_set.is_allowed_peer(&public_key.into()));
-    }
-
-    /// Announce `seed`'s key for `epoch` from the signer with `network_key`.
-    fn announce(
-        state: &SignerState,
-        network_key: &PrivateKey,
-        seed: &SignerKeySeed,
-        epoch: KeyEpoch,
-        signer_set: &BTreeSet<PublicKey>,
-    ) -> PublicKey {
-        let epoch_key = seed.epoch_key(epoch).unwrap();
-        let announcement =
-            EpochKeyAnnouncement::new(&SecretKey::from(*network_key), &epoch_key, epoch);
-        let identity = PublicKey::from_private_key(network_key);
-        state.record_epoch_key_announcement(identity, announcement, signer_set);
-        PublicKey::from(epoch_key.public_key(SECP256K1))
-    }
-
-    /// The epoch keys of a signer set are known only once every signer
-    /// in it has announced, signers outside it do not count, and a newer
-    /// epoch replaces them.
-    #[test]
-    fn epoch_keys_need_every_signer() {
-        let state = SignerState::default();
-        let network_keys: Vec<PrivateKey> = std::iter::repeat_with(|| PrivateKey::new(&mut OsRng))
-            .take(3)
-            .collect();
-        let seeds: Vec<SignerKeySeed> = (1..=3).map(|n| SignerKeySeed::from([n; 32])).collect();
-        let epoch = KeyEpoch::from_height(1050);
-        // The second and third signers stay, and the third is new.
-        let signer_set: BTreeSet<PublicKey> = network_keys[1..]
-            .iter()
-            .map(PublicKey::from_private_key)
-            .collect();
-
-        announce(&state, &network_keys[0], &seeds[0], epoch, &signer_set);
-        let second = announce(&state, &network_keys[1], &seeds[1], epoch, &signer_set);
-        assert_eq!(state.epoch_keys(epoch, &signer_set), None);
-
-        let third = announce(&state, &network_keys[2], &seeds[2], epoch, &signer_set);
-        let expected = BTreeSet::from([second, third]);
-        assert_eq!(state.epoch_keys(epoch, &signer_set), Some(expected));
-
-        // A key for the next epoch drops the keys for this one.
-        let next_epoch = KeyEpoch::from_height(3150);
-        let next = announce(&state, &network_keys[1], &seeds[1], next_epoch, &signer_set);
-        assert_eq!(state.epoch_keys(epoch, &signer_set), None);
-        let announced = state.announced_epoch_keys(next_epoch, &signer_set);
-        assert_eq!(announced, BTreeSet::from([next]));
     }
 
     #[test]

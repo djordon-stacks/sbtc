@@ -710,7 +710,8 @@ impl<C: Context, B> BlockObserver<C, B> {
     /// * sBTC limits from Emily.
     /// * The current signer set.
     /// * The current aggregate key.
-    /// * The state of `sbtc-settlement`.
+    /// * Whether the settlement contracts are deployed, and the state of
+    ///   `sbtc-settlement`.
     /// * The current bitcoin chain tip.
     async fn update_signer_state(&self, chain_tip: BitcoinBlockRef) -> Result<(), Error> {
         tracing::info!("updating the signer state with the withdrawal finality height");
@@ -722,11 +723,9 @@ impl<C: Context, B> BlockObserver<C, B> {
         tracing::info!("updating the signer state with the current signer set");
         self.set_signer_set_info().await?;
 
-        // Sweeps are v3 sweeps once sbtc-settlement holds a
-        // signers' UTXO. A failed read keeps the last known state, so they
-        // stay v3 sweeps, and a stale UTXO or expiry height only
-        // makes settle and reject calls that the signers or the contract
-        // refuse.
+        // A failed read keeps the last known state. A stale UTXO or expiry
+        // height only makes settle and reject calls that the signers or
+        // the contract refuse.
         if let Err(error) = refresh_settlement_state(&self.context).await {
             tracing::warn!(%error, "could not read the state of sbtc-settlement");
         }
@@ -1364,7 +1363,7 @@ mod tests {
         let req3 = deposit_request3.clone();
 
         // Let's add the "responses" to the field that feeds the
-        // response to the `BitcoinClient::get_tx_with_index` call.
+        // response to the `BitcoinClient::get_tx` call.
         test_harness.add_deposits(&[
             (get_tx_resp0.tx.compute_txid(), get_tx_resp0),
             (get_tx_resp1.tx.compute_txid(), get_tx_resp1),
@@ -1473,7 +1472,7 @@ mod tests {
         };
 
         // Let's add the "responses" to the field that feeds the
-        // response to the `BitcoinClient::get_tx_with_index` call.
+        // response to the `BitcoinClient::get_tx` call.
         test_harness.add_deposit(get_tx_resp0.tx.compute_txid(), get_tx_resp0);
         // Add the deposit request to the pending deposits which
         // would be returned by Emily.

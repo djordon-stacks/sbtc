@@ -42,51 +42,38 @@ pub enum Error {
         /// The maximum supported number of signing keys.
         max_signers: usize,
     },
-    /// A signer UTXO key set has an invalid threshold for its number of keys.
-    #[error("invalid signer UTXO threshold {signatures_required} for {signer_count} keys")]
-    InvalidSignerUtxoThreshold {
-        /// The requested signing threshold.
-        signatures_required: u16,
-        /// The number of keys in the set.
-        signer_count: usize,
-    },
-    /// A signer UTXO key set contains the same key twice.
-    #[error("signer UTXO key set contains a duplicate key")]
-    DuplicateSignerUtxoKey,
-    /// A signer UTXO signing script did not have the canonical form.
-    #[error("invalid signer UTXO signing script")]
-    InvalidSignerUtxoScript,
-    /// BIP32 derivation failed.
-    #[error("BIP32 derivation failed: {0}")]
-    Bip32(#[source] bitcoin::bip32::Error),
-    /// A period Stacks key announcement carried an invalid proof of possession.
-    #[error("invalid proof of possession for epoch key {0}")]
-    InvalidProofOfPossession(secp256k1::PublicKey),
     /// Settlement data has more deposits than `settle` takes.
     #[error("settlement data has {0} deposits, more than the {max} that settle takes", max = crate::settlement::MAX_SETTLEMENT_DEPOSITS)]
     TooManySettledDeposits(usize),
     /// Settlement data has more withdrawals than `settle` takes.
     #[error("settlement data has {0} withdrawals, more than the {max} that settle takes", max = crate::settlement::MAX_SETTLEMENT_WITHDRAWALS)]
     TooManySettledWithdrawals(usize),
-    /// Settlement data that passed validation could not be built as a
-    /// Clarity value.
-    #[error("could not build the settlement data as a Clarity value: {0}")]
-    SettlementClarityValue(#[source] Box<clarity::vm::errors::Error>),
-    /// The settlement data's Clarity value could not be serialized.
-    #[error("could not serialize the settlement data: {0:?}")]
-    SettlementSerialization(Box<clarity::vm::errors::InterpreterError>),
     /// The data of a settlement `OP_RETURN` is too long for one push.
     #[error("could not push the settlement OP_RETURN data: {0}")]
     SettlementOpReturnData(#[source] bitcoin::script::PushBytesError),
-    /// A sweep's position in its package is not less than the package's
-    /// size, or the package is larger than a package can be.
-    #[error("invalid package position {position} of {count} sweeps")]
-    InvalidPackagePosition {
-        /// The sweep's position in its package.
-        position: usize,
-        /// The number of sweeps in the package.
-        count: usize,
+    /// A merkle branch is longer than `settle` takes.
+    #[error("the merkle branch has {0} hashes, more than the {max} that settle takes", max = crate::settlement::MAX_MERKLE_BRANCH_LENGTH)]
+    MerkleBranchTooLong(usize),
+    /// A sweep is larger than `settle` takes.
+    #[error("sweep {txid} is {size} bytes, more than settle takes")]
+    SweepTooLarge {
+        /// The sweep's txid.
+        txid: Txid,
+        /// The sweep's size without witness data.
+        size: usize,
     },
+    /// A transaction's output 1 is not a settlement `OP_RETURN`.
+    #[error("transaction {0} is not a settlement sweep")]
+    NotSettlementSweep(Txid),
+    /// Settlement data does not match the commitment in its sweep.
+    #[error("the settlement data does not match the commitment in sweep {0}")]
+    SettlementCommitmentMismatch(Txid),
+    /// A sweep's spent outputs do not match its inputs.
+    #[error("the spent outputs do not match the inputs of sweep {0}")]
+    SweepPrevoutCount(Txid),
+    /// The recipient of a swept deposit is unknown.
+    #[error("the recipient of deposit {0} is unknown")]
+    MissingDepositRecipient(OutPoint),
     /// A v2 signer UTXO script did not have the canonical `multi_a` form.
     #[error("invalid v2 signer script")]
     InvalidSignerScript,

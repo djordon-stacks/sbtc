@@ -13,7 +13,7 @@ import { hash160 as bitcoinHash160 } from "@scure/btc-signer/utils.js";
 import { c32address } from "c32check";
 import { OutScript } from "@scure/btc-signer";
 import { Cl } from "@stacks/transactions";
-import { describe, expect, test } from "vitest";
+import { beforeEach, describe, expect, test } from "vitest";
 import {
   alice,
   blockWith,
@@ -55,7 +55,7 @@ type Settlement = {
 
 type Utxo = { txid: Uint8Array; vout: bigint; height: bigint; amount: bigint };
 
-/** The amount of the signers' UTXO that `setSignersUtxo` stores */
+/** The amount of the signers' UTXO that `activate` stores */
 const initialAmount = 1_000_000n;
 
 const governanceRole = new Uint8Array([0]);
@@ -67,6 +67,12 @@ const aliceScript = OutScript.encode({
   type: "pkh",
   hash: alicePoxAddr.hashbytes,
 });
+
+function scriptOf(recipient: { version: Uint8Array; hashbytes: Uint8Array }) {
+  const script = rov(settlementWithdrawal.recipientScript(recipient));
+  if (script === null) throw new Error("recipient has no output script");
+  return script;
+}
 
 function newSettlement(fields: Partial<Settlement> = {}): Settlement {
   return {
@@ -85,24 +91,16 @@ function signersScript() {
   return OutScript.encode({ type: "tr", pubkey: randomPublicKey().slice(1) });
 }
 
-/** A sweep's position in its package and the package's size */
-type Package = { position: number; count: number };
-
-/** A package of one sweep */
-const single: Package = { position: 0, count: 1 };
-
 /**
- * An OP_RETURN pushing
- * `<magic> 0x03 <position> <count> <commitment> <withdrawalIds>`, with
+ * An OP_RETURN pushing `<magic> 0x03 <commitment> <withdrawalIds>`, with
  * testnet magic bytes. Data longer than 75 bytes takes an OP_PUSHDATA1.
  */
 function commitmentScript(
   commitment: Uint8Array,
   withdrawalIds: Uint8Array = new Uint8Array(),
-  pkg: Package = single,
 ) {
   const data = concatBytes(
-    new Uint8Array([0x54, 0x32, 0x03, pkg.position, pkg.count]),
+    new Uint8Array([0x54, 0x32, 0x03]),
     commitment,
     withdrawalIds,
   );
@@ -122,9 +120,9 @@ function commitment(data: Settlement) {
 /**
  * Build a sweep with the layout `settle` expects: input 0 spends `utxo`,
  * input i + 1 spends deposit i, output 0 is the new signers' UTXO, output
- * 1 commits to `data` at `package`, and output i + 2 is
- * `withdrawalOutputs[i]`. Output 0 holds what is left after the outputs
- * and `txFee`.
+ * 1 commits to `data`, and output i + 2 is `withdrawalOutputs[i]`. Output
+ * 0 holds what is left after the outputs and `txFee`. `signedAt` is the
+ * Bitcoin height the signers sign the sweep at, its locktime.
  */
 function buildSweep(
   utxo: { txid: Uint8Array; vout: bigint; amount?: bigint },
@@ -134,7 +132,7 @@ function buildSweep(
     commitment?: Uint8Array;
     inputs?: BtcInput[];
     outputs?: BtcOutput[];
-    package?: Package;
+    signedAt?: bigint;
     txFee?: bigint;
   } = {},
 ) {
@@ -151,15 +149,12 @@ function buildSweep(
     { value: signersAmount, script: signersScript() },
     {
       value: 0n,
-      script: commitmentScript(
-        overrides.commitment ?? commitment(data),
-        new Uint8Array(),
-        overrides.package,
-      ),
+      script: commitmentScript(overrides.commitment ?? commitment(data)),
     },
     ...withdrawalOutputs,
   ];
-  return serializeTx({ inputs, outputs });
+  const locktime = Number(overrides.signedAt ?? 0n);
+  return serializeTx({ inputs, outputs, locktime });
 }
 
 /**
@@ -199,36 +194,36 @@ function signersUtxo(): Utxo {
   return utxo;
 }
 
-/** Set the signers' UTXO as the signer principal */
-function initialize(height = BigInt(simnet.burnBlockHeight)) {
+/** The hash of the Bitcoin block at this height */
+function burnHashAt(height: bigint) {
+  const burnHash = rov(deposit.getBurnHeader(height));
+  if (!burnHash) throw new Error("No Bitcoin block at this height");
+  return burnHash;
+}
+
+/**
+ * Activate sbtc-settlement as the signer principal, which sets the
+ * signers' UTXO and takes the deposit, withdrawal and governance roles
+ */
+function activate(height = BigInt(simnet.burnBlockHeight)) {
   const utxo = {
     txid: randomBytes(32),
     vout: 1n,
     height,
     amount: initialAmount,
   };
-  txOk(settlement.setSignersUtxo(utxo), deployer);
+  txOk(settlement.activate(utxo, height, burnHashAt(height)), deployer);
   return utxo;
 }
 
-/** Hand deposit, withdrawal, and governance to the settlement contracts */
-function handOffRoles() {
-  for (const [role, contract] of [
-    [depositRole, settlementDeposit.identifier],
-    [withdrawalRole, settlementWithdrawal.identifier],
-    [governanceRole, settlement.identifier],
-  ] as const) {
-    txOk(
-      signers.updateProtocolContractWrapper({
-        contractType: role,
-        contractAddress: contract,
-      }),
-      deployer,
-    );
-  }
+/** The contracts that hold the governance, deposit and withdrawal roles */
+function roleHolders() {
+  return [governanceRole, depositRole, withdrawalRole].map((role) =>
+    rov(registry.getActiveProtocol(role)),
+  );
 }
 
-/** Mint sBTC through the bootstrap signers, before the handoff */
+/** Mint sBTC through the bootstrap signers, before activation */
 function fund(recipient: string, amount: bigint) {
   const { burnHeight, burnHash } = getCurrentBurnInfo();
   txOk(
@@ -246,8 +241,8 @@ function fund(recipient: string, amount: bigint) {
 }
 
 /**
- * Initialize sbtc-settlement and hand it the roles. `beforeHandoff` runs
- * while the original contracts still hold them.
+ * Activate sbtc-settlement. `beforeHandoff` runs while the original
+ * contracts still hold the roles.
  */
 function setup({
   funded = 0n,
@@ -255,9 +250,7 @@ function setup({
 }: { funded?: bigint; beforeHandoff?: () => void } = {}) {
   if (funded > 0n) fund(alice, funded);
   beforeHandoff?.();
-  const utxo = initialize();
-  handOffRoles();
-  return utxo;
+  return activate();
 }
 
 function requestWithdrawal(
@@ -304,36 +297,166 @@ function lockedBalance(who: string) {
   return rovOk(token.getBalanceLocked(who));
 }
 
+describe("activate", () => {
+  const utxo = { txid: randomBytes(32), vout: 3n, height: 7n, amount: 5n };
+  /** The height of the block that confirmed the first settlement sweep */
+  const sweepHeight = 9n;
+  let burnHash: Uint8Array;
+  beforeEach(() => {
+    simnet.mineEmptyBurnBlocks(10);
+    burnHash = burnHashAt(sweepHeight);
+  });
+  const originalHolders = [
+    signers.identifier,
+    deposit.identifier,
+    withdrawal.identifier,
+  ];
+  const settlementHolders = [
+    settlement.identifier,
+    settlementDeposit.identifier,
+    settlementWithdrawal.identifier,
+  ];
+
+  test("only the signer principal can activate", () => {
+    expect(
+      txErr(settlement.activate(utxo, sweepHeight, burnHash), alice).value,
+    ).toEqual(errors.signers.ERR_INVALID_CALLER);
+    expect(rov(settlement.getSignersUtxo())).toBeNull();
+    expect(roleHolders()).toEqual(originalHolders);
+  });
+
+  test("stores the UTXO and takes every role", () => {
+    expect(rov(settlement.isActive())).toBe(false);
+    expect(roleHolders()).toEqual(originalHolders);
+    txOk(settlement.activate(utxo, sweepHeight, burnHash), deployer);
+    expect(signersUtxo()).toEqual(utxo);
+    // Nothing expires before a sweep settles
+    expect(rov(settlement.getExpiryHeight())).toEqual(0n);
+    expect(rov(settlement.isActive())).toBe(true);
+    expect(roleHolders()).toEqual(settlementHolders);
+  });
+
+  test("happens once", () => {
+    txOk(settlement.activate(utxo, sweepHeight, burnHash), deployer);
+    expect(
+      txErr(
+        settlement.activate({ ...utxo, vout: 4n }, sweepHeight, burnHash),
+        deployer,
+      ).value,
+    ).toEqual(errors.settlement.ERR_ALREADY_ACTIVATED);
+    expect(signersUtxo()).toEqual(utxo);
+  });
+
+  test("takes only the block at the first settlement sweep's height", () => {
+    const future = BigInt(simnet.burnBlockHeight + 10);
+    for (const [height, hash] of [
+      // A reorg of the sweep's block, which leaves the UTXO's block
+      [sweepHeight, randomBytes(32)],
+      [8n, burnHash],
+      [utxo.height, burnHash],
+      [future, burnHash],
+    ] as const) {
+      expect(
+        txErr(settlement.activate(utxo, height, hash), deployer).value,
+      ).toEqual(errors.settlement.ERR_SWEEP_BLOCK);
+    }
+    expect(rov(settlement.getSignersUtxo())).toBeNull();
+    expect(roleHolders()).toEqual(originalHolders);
+  });
+
+  // After a reorg, Stacks nodes replay the completions and `activate` from
+  // the orphaned fork.
+  test("fails along with replayed completions after a reorg", () => {
+    fund(alice, 1_000_000n);
+    const requestId = txOk(
+      withdrawal.initiateWithdrawalRequest({
+        amount: 10_000n,
+        recipient: alicePoxAddr,
+        maxFee: 1_000n,
+      }),
+      alice,
+    ).value;
+    simnet.mineEmptyBurnBlocks(5);
+    const { burnHeight, burnHash } = getCurrentBurnInfo();
+    const orphanedHash = randomBytes(32);
+    const sweepTxid = randomBytes(32);
+    const complete = (burnHash: Uint8Array) =>
+      deposit.completeDepositWrapper({
+        txid: utxo.txid,
+        voutIndex: 0,
+        amount: 50_000n,
+        recipient: bob,
+        burnHash,
+        burnHeight,
+        sweepTxid,
+      });
+    const accept = (burnHash: Uint8Array) =>
+      withdrawal.acceptWithdrawalRequest({
+        requestId,
+        bitcoinTxid: sweepTxid,
+        signerBitmap: 0n,
+        outputIndex: 2n,
+        fee: 500n,
+        burnHash,
+        burnHeight,
+        sweepTxid,
+      });
+
+    txErr(complete(orphanedHash), deployer);
+    txErr(accept(orphanedHash), deployer);
+    expect(
+      txErr(
+        settlement.activate(utxo, BigInt(burnHeight), orphanedHash),
+        deployer,
+      ).value,
+    ).toEqual(errors.settlement.ERR_SWEEP_BLOCK);
+
+    // So the signers can still complete the requests on the new fork.
+    txOk(complete(burnHash), deployer);
+    txOk(accept(burnHash), deployer);
+    txOk(settlement.activate(utxo, BigInt(burnHeight), burnHash), deployer);
+    expect(roleHolders()).toEqual(settlementHolders);
+  });
+
+  test("changes nothing if a role cannot move", () => {
+    // sbtc-bootstrap-signers no longer holds governance.
+    txOk(
+      signers.updateProtocolContractWrapper(
+        governanceRole,
+        settlement.identifier,
+      ),
+      deployer,
+    );
+    expect(
+      txErr(settlement.activate(utxo, sweepHeight, burnHash), deployer).value,
+    ).toEqual(errors.registry.ERR_UNAUTHORIZED);
+    expect(rov(settlement.getSignersUtxo())).toBeNull();
+    expect(roleHolders()).toEqual([
+      settlement.identifier,
+      deposit.identifier,
+      withdrawal.identifier,
+    ]);
+  });
+});
+
 describe("set-signers-utxo", () => {
-  test("only the signer principal can set the signers' UTXO", () => {
+  test("only the signer principal can set it, after activation", () => {
     const utxo = { txid: randomBytes(32), vout: 0n, height: 1n, amount: 1n };
+    expect(txErr(settlement.setSignersUtxo(utxo), deployer).value).toEqual(
+      errors.settlement.ERR_NOT_INITIALIZED,
+    );
+    const stored = activate();
     expect(txErr(settlement.setSignersUtxo(utxo), alice).value).toEqual(
       errors.settlement.ERR_UNAUTHORIZED,
     );
-    expect(rov(settlement.getSignersUtxo())).toBeNull();
-  });
-
-  test("stores the UTXO and starts a package", () => {
-    const utxo = { txid: randomBytes(32), vout: 3n, height: 7n, amount: 5n };
-    txOk(settlement.setSignersUtxo(utxo), deployer);
-    expect(signersUtxo()).toEqual(utxo);
-    expect(rov(settlement.getPackage())).toEqual({
-      position: 0n,
-      count: 1n,
-      rootHeight: 7n,
-    });
+    expect(signersUtxo()).toEqual(stored);
   });
 
   test("the signer principal can move past a sweep that cannot settle", () => {
     const utxo = setup();
-    // A sweep in the middle of a package sets the expiry height to its
-    // package's root
     const data = newSettlement();
-    const sweep = buildSweep(utxo, data, [], {
-      package: { position: 0, count: 2 },
-    });
+    const sweep = buildSweep(utxo, data, [], { signedAt: 129n });
     expect(settleSweep(sweep, data, 130).value).toEqual(true);
-    expect(rov(settlement.getExpiryHeight())).toEqual(utxo.height);
 
     // A transaction that spends the stored UTXO but cannot settle
     // confirms, and the signers point the contract at its output
@@ -345,7 +468,9 @@ describe("set-signers-utxo", () => {
     };
     txOk(settlement.setSignersUtxo(recovered), deployer);
     expect(signersUtxo()).toEqual(recovered);
-    expect(rov(settlement.getExpiryHeight())).toEqual(140n);
+    // Later sweeps in the package of the one that could not settle can
+    // still pay requests, so nothing more expires until one settles.
+    expect(rov(settlement.getExpiryHeight())).toEqual(129n);
 
     const next = newSettlement({ deposits: [newDeposit()] });
     const nextSweep = buildSweep(recovered, next);
@@ -355,7 +480,7 @@ describe("set-signers-utxo", () => {
 });
 
 describe("token metadata governance", () => {
-  test("only the current signer principal can update metadata after governance handoff", () => {
+  test("only the current signer principal can update metadata after activation", () => {
     expect(txErr(settlement.setTokenName("new sBTC"), alice).value).toEqual(
       errors.settlement.ERR_UNAUTHORIZED,
     );
@@ -363,18 +488,34 @@ describe("token metadata governance", () => {
     expect(txErr(settlement.setTokenName("new sBTC"), deployer).value).toEqual(
       errors.registry.ERR_UNAUTHORIZED,
     );
-    txOk(signers.updateProtocolContractWrapper(governanceRole, settlement.identifier), deployer);
+    txOk(
+      signers.updateProtocolContractWrapper(
+        governanceRole,
+        settlement.identifier,
+      ),
+      deployer,
+    );
 
     expect(txErr(settlement.setTokenName("bad name"), alice).value).toEqual(
       errors.settlement.ERR_UNAUTHORIZED,
     );
-    expect(txErr(token.protocolSetName({
-      newName: "bad name", contractFlag: governanceRole,
-    }), deployer).value).toEqual(errors.registry.ERR_UNAUTHORIZED);
+    expect(
+      txErr(
+        token.protocolSetName({
+          newName: "bad name",
+          contractFlag: governanceRole,
+        }),
+        deployer,
+      ).value,
+    ).toEqual(errors.registry.ERR_UNAUTHORIZED);
 
-    expect(txOk(settlement.setTokenName("new sBTC"), deployer).value).toBe(true);
+    expect(txOk(settlement.setTokenName("new sBTC"), deployer).value).toBe(
+      true,
+    );
     expect(txOk(settlement.setTokenSymbol("NSBTC"), deployer).value).toBe(true);
-    expect(txOk(settlement.setTokenUri("https://example.org/sbtc"), deployer).value).toBe(true);
+    expect(
+      txOk(settlement.setTokenUri("https://example.org/sbtc"), deployer).value,
+    ).toBe(true);
     expect(rov(token.getName()).value).toEqual("new sBTC");
     expect(rov(token.getSymbol()).value).toEqual("NSBTC");
     expect(rov(token.getTokenUri()).value).toEqual("https://example.org/sbtc");
@@ -388,21 +529,34 @@ describe("key sets", () => {
   test("numbers rotations and permits the same keys at different numbers", () => {
     const { burnHash } = getCurrentBurnInfo();
     const newKeys = randomPublicKeys(3).sort((a, b) =>
-      hex.encode(a).localeCompare(hex.encode(b)));
-    const rotate = () =>
-      settlement.rotateKeys({ newKeys, threshold: 2n });
+      hex.encode(a).localeCompare(hex.encode(b)),
+    );
+    const rotate = () => settlement.rotateKeys({ newKeys, threshold: 2n });
 
     expect(txErr(rotate(), bob).value).toEqual(
       errors.settlement.ERR_UNAUTHORIZED,
     );
     expect(rov(settlement.getKeySetCount())).toEqual(0n);
     expect(rov(settlement.getKeySet(0n))).toBeNull();
-    txOk(signers.updateProtocolContractWrapper(governanceRole, settlement.identifier), deployer);
-    expect(rov(registry.getActiveProtocol(governanceRole))).toEqual(settlement.identifier);
-    expect(txErr(settlement.rotateKeys({
-      newKeys,
-      threshold: 1n,
-    }), deployer).value).toEqual(errors.settlement.ERR_SIGNER_KEYS);
+    txOk(
+      signers.updateProtocolContractWrapper(
+        governanceRole,
+        settlement.identifier,
+      ),
+      deployer,
+    );
+    expect(rov(registry.getActiveProtocol(governanceRole))).toEqual(
+      settlement.identifier,
+    );
+    expect(
+      txErr(
+        settlement.rotateKeys({
+          newKeys,
+          threshold: 1n,
+        }),
+        deployer,
+      ).value,
+    ).toEqual(errors.settlement.ERR_SIGNER_KEYS);
 
     const stxBalance = (principal: string) =>
       simnet.getAssetsMap().get("STX")?.get(principal) ?? 0n;
@@ -414,9 +568,12 @@ describe("key sets", () => {
       keys: newKeys,
       threshold: 2n,
     });
-    expect(rov(registry.getCurrentSignerData()).currentSignerSet).toEqual(newKeys);
-    expect(rov(registry.getCurrentAggregatePubkey()))
-      .toEqual(concatBytes(new Uint8Array([0xff]), burnHash));
+    expect(rov(registry.getCurrentSignerData()).currentSignerSet).toEqual(
+      newKeys,
+    );
+    expect(rov(registry.getCurrentAggregatePubkey())).toEqual(
+      concatBytes(new Uint8Array([0xff]), burnHash),
+    );
 
     const currentSigner = rov(registry.getCurrentSignerPrincipal());
     expect(currentSigner).toEqual(constructMultisigAddress(newKeys, 2n));
@@ -432,8 +589,9 @@ describe("key sets", () => {
     expect(txOk(rotate(), currentSigner).value).toBe(true);
     expect(rov(settlement.getKeySetCount())).toEqual(2n);
     expect(stxBalance(currentSigner)).toBe(oldBalance);
-    expect(rov(registry.getCurrentAggregatePubkey()))
-      .toEqual(concatBytes(new Uint8Array([0xff]), nextHash));
+    expect(rov(registry.getCurrentAggregatePubkey())).toEqual(
+      concatBytes(new Uint8Array([0xff]), nextHash),
+    );
     expect(rov(settlement.getKeySet(2n))).toEqual({
       keys: newKeys,
       threshold: 2n,
@@ -441,11 +599,17 @@ describe("key sets", () => {
 
     simnet.mineEmptyBlocks(1);
     const replacementKeys = randomPublicKeys(3).sort((a, b) =>
-      hex.encode(a).localeCompare(hex.encode(b)));
-    expect(txOk(settlement.rotateKeys({
-      newKeys: replacementKeys,
-      threshold: 2n,
-    }), currentSigner).value).toBe(true);
+      hex.encode(a).localeCompare(hex.encode(b)),
+    );
+    expect(
+      txOk(
+        settlement.rotateKeys({
+          newKeys: replacementKeys,
+          threshold: 2n,
+        }),
+        currentSigner,
+      ).value,
+    ).toBe(true);
     expect(rov(settlement.getKeySetCount())).toEqual(3n);
     expect(rov(settlement.getKeySet(2n))).toEqual({
       keys: newKeys,
@@ -456,7 +620,9 @@ describe("key sets", () => {
       threshold: 2n,
     });
     const replacementSigner = rov(registry.getCurrentSignerPrincipal());
-    expect(replacementSigner).toEqual(constructMultisigAddress(replacementKeys, 2n));
+    expect(replacementSigner).toEqual(
+      constructMultisigAddress(replacementKeys, 2n),
+    );
     expect(stxBalance(currentSigner)).toBe(0n);
     expect(stxBalance(replacementSigner)).toBe(oldBalance);
   });
@@ -470,7 +636,7 @@ describe("key sets", () => {
   const principalFromScript = (keys: Uint8Array[], threshold: number) => {
     const script = concatBytes(
       scriptNumber(threshold),
-      ...keys.map(key => concatBytes(new Uint8Array([33]), key)),
+      ...keys.map((key) => concatBytes(new Uint8Array([33]), key)),
       scriptNumber(keys.length),
       new Uint8Array([0xae]),
     );
@@ -482,52 +648,85 @@ describe("key sets", () => {
     [17, 17],
     [127, 65],
     [128, 128],
-  ])("derives the wallet principal for %i keys and threshold %i", (count, threshold) => {
-    const keys = randomPublicKeys(count).sort((a, b) =>
-      hex.encode(a).localeCompare(hex.encode(b)));
-    txOk(signers.updateProtocolContractWrapper(governanceRole, settlement.identifier), deployer);
-    txOk(settlement.rotateKeys({
-      newKeys: keys,
-      threshold: BigInt(threshold),
-    }), deployer);
-    expect(rov(registry.getCurrentSignerPrincipal()))
-      .toEqual(principalFromScript(keys, threshold));
-  });
+  ])(
+    "derives the wallet principal for %i keys and threshold %i",
+    (count, threshold) => {
+      const keys = randomPublicKeys(count).sort((a, b) =>
+        hex.encode(a).localeCompare(hex.encode(b)),
+      );
+      txOk(
+        signers.updateProtocolContractWrapper(
+          governanceRole,
+          settlement.identifier,
+        ),
+        deployer,
+      );
+      txOk(
+        settlement.rotateKeys({
+          newKeys: keys,
+          threshold: BigInt(threshold),
+        }),
+        deployer,
+      );
+      expect(rov(registry.getCurrentSignerPrincipal())).toEqual(
+        principalFromScript(keys, threshold),
+      );
+    },
+  );
 
   test.each([
     [17, "SNA4M6FXZNYKFBV08Z7NGEBNDSAVC5RCAQ5A64KZ"],
     [128, "SN6X3HY1QXGRWQHQQ1N4RQP10RPZB0Z7X6CQWHH7"],
   ])("matches the Rust SignerWallet fixture for %i keys", (count, expected) => {
     const keys = Array.from({ length: count }, (_, index) =>
-      secp256k1.getPublicKey(new Uint8Array(32).fill(index + 1), true))
-      .sort((a, b) => hex.encode(a).localeCompare(hex.encode(b)));
-    txOk(signers.updateProtocolContractWrapper(governanceRole, settlement.identifier), deployer);
-    txOk(settlement.rotateKeys({
-      newKeys: keys,
-      threshold: BigInt(count),
-    }), deployer);
+      secp256k1.getPublicKey(new Uint8Array(32).fill(index + 1), true),
+    ).sort((a, b) => hex.encode(a).localeCompare(hex.encode(b)));
+    txOk(
+      signers.updateProtocolContractWrapper(
+        governanceRole,
+        settlement.identifier,
+      ),
+      deployer,
+    );
+    txOk(
+      settlement.rotateKeys({
+        newKeys: keys,
+        threshold: BigInt(count),
+      }),
+      deployer,
+    );
     expect(principalFromScript(keys, count)).toEqual(expected);
     expect(rov(registry.getCurrentSignerPrincipal())).toEqual(expected);
   });
 
   test("rejects unsorted and duplicate signer keys", () => {
     const keys = randomPublicKeys(3).sort((a, b) =>
-      hex.encode(a).localeCompare(hex.encode(b)));
-    txOk(signers.updateProtocolContractWrapper(governanceRole, settlement.identifier), deployer);
-    const rotate = (newKeys: Uint8Array[]) => settlement.rotateKeys({
-      newKeys,
-      threshold: 2n,
-    });
-    expect(txErr(rotate([...keys].reverse()), deployer).value)
-      .toEqual(errors.settlement.ERR_SIGNER_KEYS);
-    expect(txErr(rotate([keys[0]!, keys[0]!, keys[2]!]), deployer).value)
-      .toEqual(errors.settlement.ERR_SIGNER_KEYS);
+      hex.encode(a).localeCompare(hex.encode(b)),
+    );
+    txOk(
+      signers.updateProtocolContractWrapper(
+        governanceRole,
+        settlement.identifier,
+      ),
+      deployer,
+    );
+    const rotate = (newKeys: Uint8Array[]) =>
+      settlement.rotateKeys({
+        newKeys,
+        threshold: 2n,
+      });
+    expect(txErr(rotate([...keys].reverse()), deployer).value).toEqual(
+      errors.settlement.ERR_SIGNER_KEYS,
+    );
+    expect(
+      txErr(rotate([keys[0]!, keys[0]!, keys[2]!]), deployer).value,
+    ).toEqual(errors.settlement.ERR_SIGNER_KEYS);
     txOk(rotate(keys), deployer);
   });
 });
 
-describe("before the handoff", () => {
-  test("settle fails before the signers' UTXO is set", () => {
+describe("before activation", () => {
+  test("settle fails before activation", () => {
     const data = newSettlement();
     const sweep = buildSweep({ txid: randomBytes(32), vout: 0n }, data);
     expect(settleSweep(sweep, data, 10).value).toEqual(
@@ -535,37 +734,7 @@ describe("before the handoff", () => {
     );
   });
 
-  test("settle fails until the role contracts hold both roles", () => {
-    const utxo = initialize();
-    const data = newSettlement({ deposits: [newDeposit()] });
-    const sweep = buildSweep(utxo, data);
-    expect(settleSweep(sweep, data, 10).value).toEqual(
-      errors.settlement.ERR_NOT_ACTIVE,
-    );
-    expect(rov(settlement.isActive())).toBe(false);
-    // The deposit role alone is not enough
-    txOk(
-      signers.updateProtocolContractWrapper(
-        depositRole,
-        settlementDeposit.identifier,
-      ),
-      deployer,
-    );
-    expect(settleSweep(sweep, data, 10).value).toEqual(
-      errors.settlement.ERR_NOT_ACTIVE,
-    );
-    txOk(
-      signers.updateProtocolContractWrapper(
-        withdrawalRole,
-        settlementWithdrawal.identifier,
-      ),
-      deployer,
-    );
-    expect(rov(settlement.isActive())).toBe(true);
-    expect(settleSweep(sweep, data, 10).value).toEqual(true);
-  });
-
-  test("the signer principal can no longer mint after the handoff", () => {
+  test("the signer principal can no longer mint after activation", () => {
     setup();
     simnet.mineEmptyBlocks(1);
     const burnHeight = simnet.burnBlockHeight - 1;
@@ -921,10 +1090,15 @@ describe("settling a sweep", () => {
       deposits: [newDeposit()],
       withdrawals: [paid.id],
     });
-    const sweep = buildSweep(signersUtxo(), data, [
-      { value: 10_000n, script: aliceScript },
-    ]);
-    const receipt = settleSweep(sweep, data, paid.blockHeight + 25n);
+    // The sweep is signed after the deadline of both requests. The signers
+    // would not sign it, but the contract settles whatever confirms.
+    const sweep = buildSweep(
+      signersUtxo(),
+      data,
+      [{ value: 10_000n, script: aliceScript }],
+      { signedAt: paid.blockHeight + 25n },
+    );
+    const receipt = settleSweep(sweep, data, paid.blockHeight + 26n);
     expect(rov(registry.getWithdrawalRequest(expired.id))?.status).toEqual(
       false,
     );
@@ -1171,37 +1345,41 @@ describe("withdrawals", () => {
     expect(deadline).toEqual(first.blockHeight + 24n);
     expect(second.blockHeight).toEqual(first.blockHeight);
 
-    // Move the signers' UTXO to one block before the deadline
-    const empty = newSettlement();
-    expect(
-      settleSweep(buildSweep(signersUtxo(), empty), empty, deadline - 1n).value,
-    ).toEqual(true);
-
-    // A sweep spending it can still pay, even if it confirms later
+    // A sweep signed at the deadline can still pay, even if it confirms
+    // later
     const pay = newSettlement({
       withdrawals: [first.id],
     });
-    const paySweep = buildSweep(signersUtxo(), pay, [
-      { value: 10_000n, script: aliceScript },
-    ]);
+    const paySweep = buildSweep(
+      signersUtxo(),
+      pay,
+      [{ value: 10_000n, script: aliceScript }],
+      { signedAt: deadline },
+    );
     const paid = settleSweep(paySweep, pay, deadline + 5n);
     expect(results(paid.events, "settle-withdrawal")).toEqual(["ok"]);
+    expect(results(paid.events, "settle-reject")).toEqual([]);
 
-    // Now the signers' UTXO confirmed after the deadline
+    // A sweep signed after the deadline rejects the other request, so a
+    // later sweep cannot pay it
+    const empty = newSettlement();
+    const rejecting = settleSweep(
+      buildSweep(signersUtxo(), empty, [], { signedAt: deadline + 5n }),
+      empty,
+      deadline + 6n,
+    );
+    expect(results(rejecting.events, "settle-reject")).toEqual(["ok"]);
     const late = newSettlement({
       withdrawals: [second.id],
     });
     const lateSweep = buildSweep(signersUtxo(), late, [
       { value: 10_000n, script: aliceScript },
     ]);
-    // The sweep that paid the first request rejected the second, so a
-    // later sweep cannot pay it
-    const skipped = settleSweep(lateSweep, late, deadline + 6n);
+    const skipped = settleSweep(lateSweep, late, deadline + 7n);
     expect(skipped.value).toEqual(true);
     expect(results(skipped.events, "settle-withdrawal")).toEqual([
       errors.settlementWithdrawal.ERR_ALREADY_PROCESSED,
     ]);
-    expect(results(paid.events, "settle-reject")).toEqual(["ok"]);
     expect(rov(registry.getWithdrawalRequest(second.id))?.status).toEqual(
       false,
     );
@@ -1214,13 +1392,17 @@ describe("withdrawals", () => {
       version: new Uint8Array([6]),
       hashbytes: randomBytes(32),
     };
+    const otherScript = scriptOf(otherRecipient);
     const update = (
-      additions: typeof alicePoxAddr[],
-      removals: typeof alicePoxAddr[],
+      additions: Uint8Array[],
+      removals: Uint8Array[],
       bitcoinHeight = burnHeight,
-    ) => settlementWithdrawal.updateBlockedRecipients({
-      additions, removals, bitcoinHeight,
-    });
+    ) =>
+      settlementWithdrawal.updateBlockedRecipients({
+        additions,
+        removals,
+        bitcoinHeight,
+      });
     const request = () =>
       settlementWithdrawal.initiateWithdrawalRequest({
         amount: 10_000n,
@@ -1228,113 +1410,241 @@ describe("withdrawals", () => {
         maxFee: 1_000n,
       });
 
-    expect(txErr(update([alicePoxAddr], []), bob).value).toEqual(
+    expect(txErr(update([aliceScript], []), bob).value).toEqual(
       errors.settlementWithdrawal.ERR_BLOCKLIST_CALLER,
     );
-    expect(txErr(update([alicePoxAddr], [], burnHeight + 1), deployer).value)
-      .toEqual(errors.settlementWithdrawal.ERR_BLOCKLIST_HEIGHT);
+    expect(
+      txErr(update([aliceScript], [], burnHeight + 1), deployer).value,
+    ).toEqual(errors.settlementWithdrawal.ERR_BLOCKLIST_HEIGHT);
     expect(rov(settlementWithdrawal.getBlocklistBitcoinHeight())).toEqual(0n);
 
-    txOk(update([alicePoxAddr, otherRecipient], []), deployer);
-    expect(rov(settlementWithdrawal.getBlocklistBitcoinHeight())).toEqual(BigInt(burnHeight));
-    expect(rov(settlementWithdrawal.isBlockedRecipient(alicePoxAddr))).toBe(true);
+    txOk(update([aliceScript, otherScript], []), deployer);
+    expect(rov(settlementWithdrawal.getBlocklistBitcoinHeight())).toEqual(
+      BigInt(burnHeight),
+    );
+    expect(rov(settlementWithdrawal.isBlockedRecipient(alicePoxAddr))).toBe(
+      true,
+    );
     expect(txErr(request(), alice).value).toEqual(
       errors.settlementWithdrawal.ERR_BLOCKED_RECIPIENT,
     );
     expect(balance(alice)).toEqual(50_000n);
 
     const firstPage = rovOk(settlementWithdrawal.getBlockedRecipients(null));
-    expect(firstPage.recipients).toEqual([alicePoxAddr, otherRecipient]);
+    expect(firstPage.scripts).toEqual([aliceScript, otherScript]);
     expect(firstPage.next).toBeNull();
 
     // Retried changes are harmless; removals run before additions.
-    txOk(update([otherRecipient, otherRecipient], [alicePoxAddr, otherRecipient]), deployer);
-    expect(rov(settlementWithdrawal.isBlockedRecipient(alicePoxAddr))).toBe(false);
-    expect(rov(settlementWithdrawal.isBlockedRecipient(otherRecipient))).toBe(true);
-    expect(rovOk(settlementWithdrawal.getBlockedRecipients(null)).recipients)
-      .toEqual([otherRecipient]);
+    txOk(
+      update([otherScript, otherScript], [aliceScript, otherScript]),
+      deployer,
+    );
+    expect(rov(settlementWithdrawal.isBlockedRecipient(alicePoxAddr))).toBe(
+      false,
+    );
+    expect(rov(settlementWithdrawal.isBlockedRecipient(otherRecipient))).toBe(
+      true,
+    );
+    expect(
+      rovOk(settlementWithdrawal.getBlockedRecipients(null)).scripts,
+    ).toEqual([otherScript]);
     txOk(request(), alice);
 
-    txOk(update([], [otherRecipient, otherRecipient]), deployer);
-    expect(rov(settlementWithdrawal.isBlockedRecipient(otherRecipient))).toBe(false);
-    expect(rovOk(settlementWithdrawal.getBlockedRecipients(null)).recipients).toEqual([]);
+    txOk(update([], [otherScript, otherScript]), deployer);
+    expect(rov(settlementWithdrawal.isBlockedRecipient(otherRecipient))).toBe(
+      false,
+    );
+    expect(
+      rovOk(settlementWithdrawal.getBlockedRecipients(null)).scripts,
+    ).toEqual([]);
     txOk(update([], []), deployer);
-    expect(rov(settlementWithdrawal.getBlocklistBitcoinHeight())).toEqual(BigInt(burnHeight));
+    expect(rov(settlementWithdrawal.getBlocklistBitcoinHeight())).toEqual(
+      BigInt(burnHeight),
+    );
   });
 
   test("splices head, middle, and tail while preserving pagination order", () => {
     setup();
     const { burnHeight } = getCurrentBurnInfo();
-    const recipients = Array.from({ length: 205 }, (_, i) => {
+    const scripts = Array.from({ length: 205 }, (_, i) => {
       const hashbytes = new Uint8Array(32);
       hashbytes[0] = i & 255;
       hashbytes[1] = i >> 8;
-      return { version: new Uint8Array([6]), hashbytes };
+      return scriptOf({ version: new Uint8Array([6]), hashbytes });
     });
-    const update = (additions: typeof recipients, removals: typeof recipients) =>
+    const update = (additions: Uint8Array[], removals: Uint8Array[]) =>
       settlementWithdrawal.updateBlockedRecipients({
-        additions, removals, bitcoinHeight: burnHeight,
+        additions,
+        removals,
+        bitcoinHeight: burnHeight,
       });
-    txOk(update(recipients, []), deployer);
+    txOk(update(scripts, []), deployer);
     const collect = () => {
-      type Recipient = { version: Uint8Array; hashbytes: Uint8Array };
-      const all: Recipient[] = [];
-      let cursor: Recipient | null = null;
+      const all: Uint8Array[] = [];
+      let cursor: Uint8Array | null = null;
       do {
-        const page: { recipients: Recipient[]; next: Recipient | null } =
-          rovOk(settlementWithdrawal.getBlockedRecipients(cursor));
-        all.push(...page.recipients);
+        const page: { scripts: Uint8Array[]; next: Uint8Array | null } = rovOk(
+          settlementWithdrawal.getBlockedRecipients(cursor),
+        );
+        all.push(...page.scripts);
         cursor = page.next;
       } while (cursor !== null);
       return all;
     };
-    expect(collect()).toEqual(recipients);
+    expect(collect()).toEqual(scripts);
 
-    txOk(update([], [recipients[0]!, recipients[100]!, recipients[204]!]), deployer);
-    const expected = recipients.filter((_, i) => ![0, 100, 204].includes(i));
+    txOk(update([], [scripts[0]!, scripts[100]!, scripts[204]!]), deployer);
+    const expected = scripts.filter((_, i) => ![0, 100, 204].includes(i));
     expect(collect()).toEqual(expected);
-    txOk(update([recipients[100]!], []), deployer);
-    expect(collect()).toEqual([...expected, recipients[100]!]);
+    txOk(update([scripts[100]!], []), deployer);
+    expect(collect()).toEqual([...expected, scripts[100]!]);
+  });
+
+  test("blocks every recipient version that has the same output script", () => {
+    setup({ funded: 100_000n });
+    const { burnHeight } = getCurrentBurnInfo();
+    // P2SH, P2SH-P2WPKH and P2SH-P2WSH all pay `a9 14 <hash> 87`.
+    const hashbytes = randomBytes(20);
+    const versions = [1, 2, 3].map((version) => ({
+      version: new Uint8Array([version]),
+      hashbytes,
+    }));
+    const script = OutScript.encode({ type: "sh", hash: hashbytes });
+    const update = (additions: Uint8Array[], removals: Uint8Array[]) =>
+      settlementWithdrawal.updateBlockedRecipients({
+        additions,
+        removals,
+        bitcoinHeight: burnHeight,
+      });
+    const request = (recipient: (typeof versions)[number]) =>
+      settlementWithdrawal.initiateWithdrawalRequest({
+        amount: 10_000n,
+        recipient,
+        maxFee: 1_000n,
+      });
+
+    txOk(update([script], []), deployer);
+    for (const recipient of versions) {
+      expect(scriptOf(recipient)).toEqual(script);
+      expect(rov(settlementWithdrawal.isBlockedRecipient(recipient))).toBe(
+        true,
+      );
+      expect(txErr(request(recipient), alice).value).toEqual(
+        errors.settlementWithdrawal.ERR_BLOCKED_RECIPIENT,
+      );
+    }
+
+    txOk(update([], [script]), deployer);
+    for (const recipient of versions) {
+      expect(rov(settlementWithdrawal.isBlockedRecipient(recipient))).toBe(
+        false,
+      );
+      txOk(request(recipient), alice);
+    }
+  });
+
+  test("stores a script that no recipient has without blocking anything", () => {
+    setup({ funded: 50_000n });
+    const { burnHeight } = getCurrentBurnInfo();
+    const junk = randomBytes(34);
+    txOk(
+      settlementWithdrawal.updateBlockedRecipients({
+        additions: [junk],
+        removals: [],
+        bitcoinHeight: burnHeight,
+      }),
+      deployer,
+    );
+    expect(
+      rovOk(settlementWithdrawal.getBlockedRecipients(null)).scripts,
+    ).toEqual([junk]);
+    expect(rov(settlementWithdrawal.isBlockedRecipient(alicePoxAddr))).toBe(
+      false,
+    );
+    txOk(
+      settlementWithdrawal.initiateWithdrawalRequest({
+        amount: 10_000n,
+        recipient: alicePoxAddr,
+        maxFee: 1_000n,
+      }),
+      alice,
+    );
   });
 
   test("records a new Bitcoin height even when the blocklist is unchanged", () => {
     setup();
     const { burnHeight } = getCurrentBurnInfo();
-    txOk(settlementWithdrawal.updateBlockedRecipients({
-      additions: [alicePoxAddr], removals: [], bitcoinHeight: burnHeight,
-    }), deployer);
+    txOk(
+      settlementWithdrawal.updateBlockedRecipients({
+        additions: [aliceScript],
+        removals: [],
+        bitcoinHeight: burnHeight,
+      }),
+      deployer,
+    );
     simnet.mineEmptyBlocks(1);
     const nextHeight = simnet.burnBlockHeight;
-    txOk(settlementWithdrawal.updateBlockedRecipients({
-      additions: [], removals: [], bitcoinHeight: nextHeight,
-    }), deployer);
-    expect(rov(settlementWithdrawal.getBlocklistBitcoinHeight())).toEqual(BigInt(nextHeight));
-    expect(txErr(settlementWithdrawal.updateBlockedRecipients({
-      additions: [], removals: [], bitcoinHeight: burnHeight,
-    }), deployer).value).toEqual(errors.settlementWithdrawal.ERR_BLOCKLIST_HEIGHT);
-    expect(rov(settlementWithdrawal.isBlockedRecipient(alicePoxAddr))).toBe(true);
+    txOk(
+      settlementWithdrawal.updateBlockedRecipients({
+        additions: [],
+        removals: [],
+        bitcoinHeight: nextHeight,
+      }),
+      deployer,
+    );
+    expect(rov(settlementWithdrawal.getBlocklistBitcoinHeight())).toEqual(
+      BigInt(nextHeight),
+    );
+    expect(
+      txErr(
+        settlementWithdrawal.updateBlockedRecipients({
+          additions: [],
+          removals: [],
+          bitcoinHeight: burnHeight,
+        }),
+        deployer,
+      ).value,
+    ).toEqual(errors.settlementWithdrawal.ERR_BLOCKLIST_HEIGHT);
+    expect(rov(settlementWithdrawal.isBlockedRecipient(alicePoxAddr))).toBe(
+      true,
+    );
   });
 
   test("records the first request made after the first blocklist update", () => {
     setup({ funded: 50_000n });
     const request = () =>
-      txOk(settlementWithdrawal.initiateWithdrawalRequest({
-        amount: 10_000n,
-        recipient: alicePoxAddr,
-        maxFee: 1_000n,
-      }), alice).value;
+      txOk(
+        settlementWithdrawal.initiateWithdrawalRequest({
+          amount: 10_000n,
+          recipient: alicePoxAddr,
+          maxFee: 1_000n,
+        }),
+        alice,
+      ).value;
 
     // A request before the blocklist is set is not screened.
     request();
     expect(rov(settlementWithdrawal.getFirstScreenedRequest())).toBeNull();
-    expect(txErr(settlementWithdrawal.updateBlockedRecipients({
-      additions: [], removals: [], bitcoinHeight: 0n,
-    }), deployer).value).toEqual(errors.settlementWithdrawal.ERR_BLOCKLIST_HEIGHT);
+    expect(
+      txErr(
+        settlementWithdrawal.updateBlockedRecipients({
+          additions: [],
+          removals: [],
+          bitcoinHeight: 0n,
+        }),
+        deployer,
+      ).value,
+    ).toEqual(errors.settlementWithdrawal.ERR_BLOCKLIST_HEIGHT);
 
     const { burnHeight } = getCurrentBurnInfo();
-    txOk(settlementWithdrawal.updateBlockedRecipients({
-      additions: [], removals: [], bitcoinHeight: burnHeight,
-    }), deployer);
+    txOk(
+      settlementWithdrawal.updateBlockedRecipients({
+        additions: [],
+        removals: [],
+        bitcoinHeight: burnHeight,
+      }),
+      deployer,
+    );
     expect(rov(settlementWithdrawal.getFirstScreenedRequest())).toBeNull();
 
     const first = request();
@@ -1342,9 +1652,13 @@ describe("withdrawals", () => {
       requestId: first,
       bitcoinHeight: BigInt(simnet.burnBlockHeight),
     };
-    expect(rov(settlementWithdrawal.getFirstScreenedRequest())).toEqual(recorded);
+    expect(rov(settlementWithdrawal.getFirstScreenedRequest())).toEqual(
+      recorded,
+    );
     request();
-    expect(rov(settlementWithdrawal.getFirstScreenedRequest())).toEqual(recorded);
+    expect(rov(settlementWithdrawal.getFirstScreenedRequest())).toEqual(
+      recorded,
+    );
   });
 
   test("can load an OFAC-sized blocklist in one call", () => {
@@ -1356,12 +1670,23 @@ describe("withdrawals", () => {
       hashbytes[1] = i >> 8;
       return { version: new Uint8Array([6]), hashbytes };
     });
-    txOk(settlementWithdrawal.updateBlockedRecipients({
-      additions: recipients, removals: [], bitcoinHeight: burnHeight,
-    }), deployer);
-    expect(rov(settlementWithdrawal.isBlockedRecipient(recipients[0]!))).toBe(true);
-    expect(rov(settlementWithdrawal.isBlockedRecipient(recipients[534]!))).toBe(true);
-    expect(rov(settlementWithdrawal.getBlocklistBitcoinHeight())).toEqual(BigInt(burnHeight));
+    txOk(
+      settlementWithdrawal.updateBlockedRecipients({
+        additions: recipients.map(scriptOf),
+        removals: [],
+        bitcoinHeight: burnHeight,
+      }),
+      deployer,
+    );
+    expect(rov(settlementWithdrawal.isBlockedRecipient(recipients[0]!))).toBe(
+      true,
+    );
+    expect(rov(settlementWithdrawal.isBlockedRecipient(recipients[534]!))).toBe(
+      true,
+    );
+    expect(rov(settlementWithdrawal.getBlocklistBitcoinHeight())).toEqual(
+      BigInt(burnHeight),
+    );
   });
 
   test("users can request withdrawals with validated recipients", () => {
@@ -1403,7 +1728,7 @@ describe("withdrawals", () => {
   });
 });
 
-/** Request a withdrawal through sbtc-withdrawal, before the handoff */
+/** Request a withdrawal through sbtc-withdrawal, before activation */
 function requestBeforeHandoff() {
   const id = txOk(
     withdrawal.initiateWithdrawalRequest({
@@ -1419,9 +1744,9 @@ function requestBeforeHandoff() {
 }
 
 describe("reject", () => {
-  test("rejects once the signers' UTXO confirmed after the deadline", () => {
+  test("rejects once a sweep signed after the deadline settles", () => {
     // settle rejects the requests made through sbtc-settlement-withdrawal,
-    // so `reject` is for those made before the handoff.
+    // so `reject` is for those made before activation.
     let request = { id: 0n, blockHeight: 0n };
     setup({
       funded: 100_000n,
@@ -1436,15 +1761,19 @@ describe("reject", () => {
     );
 
     const empty = newSettlement();
-    settleSweep(buildSweep(signersUtxo(), empty), empty, deadline);
+    settleSweep(
+      buildSweep(signersUtxo(), empty, [], { signedAt: deadline }),
+      empty,
+      deadline + 1n,
+    );
     expect(txErr(settlement.reject(request.id), charlie).value).toEqual(
       errors.settlementWithdrawal.ERR_NOT_EXPIRED,
     );
 
     const afterDeadline = settleSweep(
-      buildSweep(signersUtxo(), empty),
+      buildSweep(signersUtxo(), empty, [], { signedAt: deadline + 1n }),
       empty,
-      deadline + 1n,
+      deadline + 2n,
     );
     expect(results(afterDeadline.events, "settle-reject")).toEqual([]);
 
@@ -1475,7 +1804,7 @@ describe("reject", () => {
     const paySweep = buildSweep(signersUtxo(), pay, [
       { value: 10_000n, script: aliceScript },
     ]);
-    const paid = settleSweep(paySweep, pay, deadline + 2n);
+    const paid = settleSweep(paySweep, pay, deadline + 3n);
     expect(results(paid.events, "settle-withdrawal")).toEqual([
       errors.settlementWithdrawal.ERR_ALREADY_PROCESSED,
     ]);
@@ -1493,7 +1822,9 @@ describe("reject", () => {
     settleSweep(paySweep, pay, request.blockHeight + 1n);
     const empty = newSettlement();
     settleSweep(
-      buildSweep(signersUtxo(), empty),
+      buildSweep(signersUtxo(), empty, [], {
+        signedAt: request.blockHeight + 99n,
+      }),
       empty,
       request.blockHeight + 100n,
     );
@@ -1505,7 +1836,7 @@ describe("reject", () => {
     );
   });
 
-  test("fails for unknown requests and before initialize", () => {
+  test("fails for unknown requests and before activation", () => {
     expect(txErr(settlement.reject(1n), bob).value).toEqual(
       errors.settlement.ERR_NOT_INITIALIZED,
     );
@@ -1516,10 +1847,10 @@ describe("reject", () => {
   });
 });
 
-describe("packages", () => {
-  /** Settle a sweep at `pkg` that pays `requests` */
-  function settleAt(
-    pkg: Package,
+describe("expiry", () => {
+  /** Settle a sweep signed at `signedAt` that pays `requests` */
+  function settleSignedAt(
+    signedAt: bigint,
     height: bigint,
     requests: { id: bigint }[] = [],
   ) {
@@ -1528,14 +1859,23 @@ describe("packages", () => {
       signersUtxo(),
       data,
       requests.map(() => ({ value: 10_000n, script: aliceScript })),
-      { package: pkg },
+      { signedAt },
     );
     return settleSweep(sweep, data, height);
   }
 
+  test("the expiry height is the locktime of the last settled sweep", () => {
+    setup();
+    expect(rov(settlement.getExpiryHeight())).toEqual(0n);
+    settleSignedAt(500n, 505n);
+    expect(rov(settlement.getExpiryHeight())).toEqual(500n);
+    settleSignedAt(505n, 506n);
+    expect(rov(settlement.getExpiryHeight())).toEqual(505n);
+  });
+
   test("a payment accepts a pending request whatever the deadline", () => {
-    // settle never rejects a request made before the handoff, so it is
-    // still pending after a package that ends past its deadline.
+    // settle never rejects a request made before activation, so it is
+    // still pending after a sweep signed past its deadline.
     let request = { id: 0n, blockHeight: 0n };
     setup({
       funded: 100_000n,
@@ -1545,10 +1885,10 @@ describe("packages", () => {
     });
     const deadline = request.blockHeight + 24n;
 
-    // A new package from a UTXO confirmed at the deadline should not pay
-    // the request, but once it has, the request is accepted, not refunded.
-    settleAt({ position: 0, count: 1 }, deadline);
-    const late = settleAt({ position: 0, count: 1 }, deadline + 1n, [request]);
+    // The signers should not sign a payment of the request now, but once
+    // they have, the request is accepted, not refunded.
+    settleSignedAt(deadline + 1n, deadline + 2n);
+    const late = settleSignedAt(deadline + 2n, deadline + 3n, [request]);
     expect(results(late.events, "settle-withdrawal")).toEqual(["ok"]);
     expect(results(late.events, "settle-reject")).toEqual([]);
     expect(lockedBalance(alice)).toEqual(0n);
@@ -1557,80 +1897,59 @@ describe("packages", () => {
     );
   });
 
+  // The signers sign a payment at the deadline that spends a confirmed
+  // sweep. A reorg then drops that sweep, and it confirms again after the
+  // deadline, however long that takes. The payment is still valid, so
+  // settling the first sweep must not reject the request.
+  for (const delay of [1n, 6n, 100n]) {
+    test(`a reorg that delays a sweep ${delay} blocks rejects nothing it can pay`, () => {
+      setup({ funded: 100_000n });
+      const request = requestWithdrawal();
+      const deadline = request.blockHeight + 24n;
+
+      const first = settleSignedAt(deadline - 1n, deadline + delay);
+      expect(results(first.events, "settle-reject")).toEqual([]);
+      expect(txErr(settlement.reject(request.id), charlie).value).toEqual(
+        errors.settlementWithdrawal.ERR_NOT_EXPIRED,
+      );
+
+      const second = settleSignedAt(deadline, deadline + delay + 1n, [request]);
+      expect(results(second.events, "settle-withdrawal")).toEqual(["ok"]);
+      expect(lockedBalance(alice)).toEqual(0n);
+      // The sweep has no fee, so the max fee comes back
+      expect(balance(alice)).toEqual(100_000n - 10_000n);
+      expect(rov(registry.getWithdrawalRequest(request.id))?.status).toEqual(
+        true,
+      );
+    });
+  }
+
   test("a later sweep in the package pays a request after its deadline", () => {
     setup({ funded: 100_000n });
-    const request = requestWithdrawal(10_000n, 1_000n);
+    const request = requestWithdrawal();
     const deadline = request.blockHeight + 24n;
 
-    // The first sweep confirms at the deadline. The second one, which
-    // pays the request, spends its UTXO, so the request must stay
-    // pending.
-    const first = settleAt({ position: 0, count: 2 }, deadline);
-    expect(first.value).toEqual(true);
+    // Both sweeps are signed at the deadline and confirm after it.
+    const first = settleSignedAt(deadline, deadline + 1n);
     expect(results(first.events, "settle-reject")).toEqual([]);
-    expect(rov(settlement.getExpiryHeight())).toBeLessThan(deadline);
-    expect(txErr(settlement.reject(request.id), charlie).value).toEqual(
-      errors.settlementWithdrawal.ERR_NOT_EXPIRED,
-    );
-
-    const second = settleAt({ position: 1, count: 2 }, deadline + 1n, [
-      request,
-    ]);
+    const second = settleSignedAt(deadline, deadline + 2n, [request]);
     expect(results(second.events, "settle-withdrawal")).toEqual(["ok"]);
     expect(lockedBalance(alice)).toEqual(0n);
-    // The sweep has no fee, so the max fee comes back
-    expect(balance(alice)).toEqual(100_000n - 10_000n);
-    expect(rov(registry.getWithdrawalRequest(request.id))?.status).toEqual(
-      true,
-    );
   });
 
-  test("requests expire after the last sweep of the package", () => {
-    const utxo = setup({ funded: 100_000n });
-    const request = requestWithdrawal(10_000n, 1_000n);
+  test("requests expire with a sweep signed after the deadline", () => {
+    setup({ funded: 100_000n });
+    const request = requestWithdrawal();
     const deadline = request.blockHeight + 24n;
 
-    settleAt({ position: 0, count: 3 }, deadline);
-    const middle = settleAt({ position: 1, count: 3 }, deadline + 1n);
-    expect(results(middle.events, "settle-reject")).toEqual([]);
-    expect(rov(settlement.getPackage())).toEqual({
-      position: 1n,
-      count: 3n,
-      rootHeight: utxo.height,
-    });
-
-    const last = settleAt({ position: 2, count: 3 }, deadline + 2n);
-    expect(rov(settlement.getExpiryHeight())).toEqual(deadline + 2n);
+    const last = settleSignedAt(deadline, deadline + 1n);
+    expect(results(last.events, "settle-reject")).toEqual([]);
+    const next = settleSignedAt(deadline + 1n, deadline + 2n);
     expect(
-      printEvents(last.events).filter((e) => e.topic === "settle-reject"),
+      printEvents(next.events).filter((e) => e.topic === "settle-reject"),
     ).toMatchObject([{ requestId: request.id }]);
     expect(lockedBalance(alice)).toEqual(0n);
     expect(balance(alice)).toEqual(100_000n);
-  });
-
-  test("a new package ends the last one", () => {
-    setup({ funded: 100_000n });
-    const request = requestWithdrawal(10_000n, 1_000n);
-    const deadline = request.blockHeight + 24n;
-
-    // The rest of the first package conflicts with a new package that
-    // spends the first sweep's UTXO, which confirmed after the deadline.
-    // So the new package can't pay the request, and it is rejected.
-    settleAt({ position: 0, count: 3 }, deadline + 1n);
-    const next = settleAt({ position: 0, count: 2 }, deadline + 2n);
-    expect(rov(settlement.getExpiryHeight())).toEqual(deadline + 1n);
-    expect(results(next.events, "settle-reject")).toEqual(["ok"]);
-    expect(balance(alice)).toEqual(100_000n);
-  });
-
-  test("the initial UTXO ends a package of one", () => {
-    const utxo = setup();
-    expect(rov(settlement.getPackage())).toEqual({
-      position: 0n,
-      count: 1n,
-      rootHeight: utxo.height,
-    });
-    expect(rov(settlement.getExpiryHeight())).toEqual(utxo.height);
   });
 });
 
@@ -1700,17 +2019,17 @@ describe("rejecting during settlement", () => {
     // Not yet expired
     const empty = newSettlement();
     const before = settleSweep(
-      buildSweep(signersUtxo(), empty),
+      buildSweep(signersUtxo(), empty, [], { signedAt: deadline }),
       empty,
-      deadline,
+      deadline + 1n,
     );
     expect(results(before.events, "settle-reject")).toEqual([]);
 
-    // The old requests expire with the new signers' UTXO
+    // The old requests expire with a sweep signed after their deadline
     const receipt = settleSweep(
-      buildSweep(signersUtxo(), empty),
+      buildSweep(signersUtxo(), empty, [], { signedAt: deadline + 1n }),
       empty,
-      deadline + 1n,
+      deadline + 2n,
     );
     expect(receipt.value).toEqual(true);
     expect(results(receipt.events, "settle-reject")).toEqual(["ok", "ok"]);
@@ -1729,10 +2048,13 @@ describe("rejecting during settlement", () => {
     const [paid, unpaid] = [requestWithdrawal(), requestWithdrawal()];
     const deadline = paid.blockHeight + 24n;
     const data = newSettlement({ withdrawals: [paid.id] });
-    const sweep = buildSweep(signersUtxo(), data, [
-      { value: 10_000n, script: aliceScript },
-    ]);
-    const receipt = settleSweep(sweep, data, deadline + 1n);
+    const sweep = buildSweep(
+      signersUtxo(),
+      data,
+      [{ value: 10_000n, script: aliceScript }],
+      { signedAt: deadline + 1n },
+    );
+    const receipt = settleSweep(sweep, data, deadline + 2n);
     expect(results(receipt.events, "settle-withdrawal")).toEqual(["ok"]);
     expect(results(receipt.events, "settle-reject")).toEqual(["ok"]);
     expect(rov(registry.getWithdrawalRequest(paid.id))?.status).toEqual(true);
@@ -1747,9 +2069,9 @@ describe("rejecting during settlement", () => {
     const deadline = requests[0].blockHeight + 24n;
     const empty = newSettlement();
     const first = settleSweep(
-      buildSweep(signersUtxo(), empty),
+      buildSweep(signersUtxo(), empty, [], { signedAt: deadline + 1n }),
       empty,
-      deadline + 1n,
+      deadline + 2n,
     );
     expect(results(first.events, "settle-reject")).toHaveLength(50);
     expect(pendingIds()).toEqual(requests.slice(50).map((r) => r.id));
@@ -1760,9 +2082,9 @@ describe("rejecting during settlement", () => {
     );
     expect(pendingIds()).toEqual([requests[50].id]);
     const second = settleSweep(
-      buildSweep(signersUtxo(), empty),
+      buildSweep(signersUtxo(), empty, [], { signedAt: deadline + 2n }),
       empty,
-      deadline + 2n,
+      deadline + 3n,
     );
     expect(results(second.events, "settle-reject")).toEqual(["ok"]);
     expect(pendingIds()).toEqual([]);
@@ -1940,18 +2262,16 @@ describe("costs", () => {
       ),
       withdrawals: requests.map((r) => r.id),
     });
+    // Signed after the deadline, the sweep still pays the requests, since
+    // accepting does not check it, and rejects the expired ones.
+    const signedAt = requests[0].blockHeight + (expiredCount > 0 ? 25n : 0n);
     const sweep = buildSweep(
       signersUtxo(),
       data,
       requests.map(() => ({ value: 10_000n, script: aliceScript })),
+      { signedAt },
     );
-    // After the deadline the sweep still pays the requests, since
-    // accepting does not check it, and rejects the expired ones.
-    const height =
-      expiredCount > 0
-        ? requests[0].blockHeight + 25n
-        : requests[0].blockHeight + 1n;
-    const receipt = settleSweep(sweep, data, height);
+    const receipt = settleSweep(sweep, data, signedAt + 1n);
     expect(receipt.value).toEqual(true);
     expect(results(receipt.events, "settle-reject")).toHaveLength(
       expired.length,
@@ -1991,7 +2311,7 @@ describe("costs", () => {
 });
 
 describe("settlement serialization", () => {
-  // The same settlement as `cross_check_settlement` in
+  // The same settlement as `cross_check_serialization` in
   // sbtc/src/settlement.rs, which pins its serialization and commitment.
   test("matches the signers' serialization and commitment", () => {
     const address = "ST1PQHQKV0RJXZFY1DGX8MNSNYVE3VGZJSRTPGZGM";
@@ -2025,35 +2345,24 @@ describe("commitment scripts", () => {
     return rov(settlement.readCommitmentScript(script));
   }
   function isCommitment(script: Uint8Array, c = value) {
-    const op = read(script);
-    return op !== null && hex.encode(op.commitment) === hex.encode(c);
+    const found = read(script);
+    return found !== null && hex.encode(found) === hex.encode(c);
   }
-
-  test("the package position and count precede the commitment", () => {
-    expect(read(commitmentScript(value, new Uint8Array(), single))).toEqual({
-      position: 0n,
-      count: 1n,
-      commitment: value,
-    });
-    expect(
-      read(commitmentScript(value, randomBytes(3), { position: 4, count: 25 })),
-    ).toEqual({ position: 4n, count: 25n, commitment: value });
-  });
 
   test("the withdrawal IDs may follow the commitment", () => {
     expect(isCommitment(commitmentScript(value))).toBe(true);
-    // 38 bytes of IDs still fit a direct push
-    const direct = commitmentScript(value, randomBytes(38));
+    // 40 bytes of IDs still fit a direct push
+    const direct = commitmentScript(value, randomBytes(40));
     expect(direct[1]).toBe(75);
     expect(isCommitment(direct)).toBe(true);
-    // 43 bytes of IDs take an OP_PUSHDATA1
-    const pushdata1 = commitmentScript(value, randomBytes(43));
+    // 45 bytes of IDs take an OP_PUSHDATA1
+    const pushdata1 = commitmentScript(value, randomBytes(45));
     expect(Array.from(pushdata1.slice(0, 3))).toEqual([0x6a, 0x4c, 80]);
     expect(isCommitment(pushdata1)).toBe(true);
   });
 
   test("the push must describe the script", () => {
-    const script = commitmentScript(value, randomBytes(43));
+    const script = commitmentScript(value, randomBytes(45));
     // A wrong commitment
     expect(isCommitment(script, randomBytes(32))).toBe(false);
     // An OP_PUSHDATA1 length that does not match
@@ -2061,9 +2370,9 @@ describe("commitment scripts", () => {
     // A direct push longer than 75 bytes is not a push
     const tooLong = concatBytes(new Uint8Array([0x6a, 80]), script.slice(3));
     expect(read(tooLong)).toBeNull();
-    // Data too short to hold the package and the commitment
+    // Data too short to hold the commitment
     const short = concatBytes(
-      new Uint8Array([0x6a, 36, 0x54, 0x32, 0x03, 0, 1]),
+      new Uint8Array([0x6a, 34, 0x54, 0x32, 0x03]),
       value.slice(0, 31),
     );
     expect(read(short)).toBeNull();

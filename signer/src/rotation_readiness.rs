@@ -1,23 +1,14 @@
 //! # Rotation readiness event loop
 //!
 //! This loop is used to handle the signer's readiness protocol during a
-//! key rotation. Each signer broadcasts readiness for its configured
-//! signer set and threshold while the registry does not match them.
-//!
-//! Once rotations go through `sbtc-settlement`, readiness also carries the
-//! sender's epoch key for the epoch at its chain tip, and the registry
-//! should hold every configured signer's epoch key for that epoch. A
-//! signer sends readiness when that epoch is new or its configuration
-//! disagrees with the registry, and keeps only epoch keys for the epoch
-//! at its own chain tip. A rotation needs every configured signer's epoch
-//! key and readiness.
+//! key rotation. It broadcasts readiness at each Bitcoin block whenever it
+//! detects that the signer set from the config doesn't match the
+//! registry's. It also records peer readiness for signer peers.
 //!
 //! The information stored here is used when validating a proposed key
 //! rotation contract call.
 
 use futures::StreamExt as _;
-use sbtc::signer_utxo_keys::EpochKeyAnnouncement;
-use secp256k1::SecretKey;
 
 use crate::ROTATION_READINESS_WINDOW;
 use crate::context::Context;
@@ -33,8 +24,6 @@ use crate::message::Payload;
 use crate::message::RotationReadiness;
 use crate::message::SignerMessage;
 use crate::network::MessageTransfer;
-use crate::stacks::api::StacksInteract as _;
-use crate::stacks::settlement::settlement_rotates_keys;
 use crate::storage::DbRead as _;
 use crate::storage::model::BitcoinBlockRef;
 
@@ -45,29 +34,14 @@ pub async fn num_ready_signers<C>(ctx: &C, chain_tip: &BitcoinBlockRef) -> Resul
 where
     C: Context,
 {
-    let Some(key_set_id) = ctx.state().configured_key_set_id() else {
-        return Ok(0);
-    };
-    num_ready_signers_for(ctx, chain_tip, key_set_id).await
-}
-
-/// Count readiness for a chosen key set, including this signer when it has
-/// collected and verified that set.
-pub async fn num_ready_signers_for<C>(
-    ctx: &C,
-    chain_tip: &BitcoinBlockRef,
-    key_set_id: sbtc::KeySetId,
-) -> Result<usize, Error>
-where
-    C: Context,
-{
     let state = ctx.state();
     let db = ctx.get_storage();
     let oldest_height = chain_tip
         .block_height
         .saturating_sub(ROTATION_READINESS_WINDOW - 1);
-    let mut num_ready = 1;
-    for (block_hash, num_signers) in state.rotation_readiness_tips_for(key_set_id) {
+
+    let mut num_ready = usize::from(state.configured_key_set_id().is_some());
+    for (block_hash, num_signers) in state.rotation_readiness_tips() {
         let block = db.get_bitcoin_block(&block_hash).await?;
         if block.is_some_and(|block| block.block_height >= oldest_height) {
             num_ready += num_signers;
@@ -119,9 +93,7 @@ where
                     }
                 }
                 SignerSignal::Event(SignerEvent::P2P(P2PEvent::MessageReceived(msg))) => {
-                    if let Err(error) = self.record_rotation_readiness(&msg).await {
-                        tracing::warn!(%error, "could not record rotation readiness");
-                    }
+                    self.record_rotation_readiness(&msg);
                 }
                 _ => {}
             }
@@ -131,7 +103,7 @@ where
         Ok(())
     }
 
-    /// Broadcast readiness while a rotation is due.
+    /// Broadcast readiness while our key set differs from the registry.
     #[tracing::instrument(skip_all, fields(
         bitcoin_tip_hash = %chain_tip.block_hash,
         bitcoin_tip_height = %chain_tip.block_height,
@@ -139,123 +111,50 @@ where
     async fn send_rotation_readiness(&mut self, chain_tip: &BitcoinBlockRef) -> Result<(), Error> {
         let config = &self.context.config().signer;
         let state = self.context.state();
-        if !config.is_dkg_disabled(chain_tip.block_height) {
-            return Ok(());
-        }
         let Some(key_set_id) = state.configured_key_set_id() else {
             return Ok(());
         };
-        let epoch_key = if settlement_rotates_keys(&self.context, chain_tip.block_height).await? {
-            let Some(announcement) = self.due_epoch_key(chain_tip).await? else {
-                return Ok(());
-            };
-            Some(announcement)
-        } else {
-            let registry_matches = state.registry_signer_set_info().is_some_and(|info| {
-                info.matches(
-                    &config.bootstrap_signing_set,
-                    config.bootstrap_signatures_required,
-                )
-            });
-            if registry_matches {
-                return Ok(());
-            }
-            None
-        };
+        let registry_matches = state.registry_signer_set_info().is_some_and(|info| {
+            info.matches(
+                &config.bootstrap_signing_set,
+                config.bootstrap_signatures_required,
+            )
+        });
+        if !config.is_dkg_disabled(chain_tip.block_height) || registry_matches {
+            return Ok(());
+        }
 
         tracing::info!(%key_set_id, "sending our rotation readiness");
         let readiness = RotationReadiness {
             key_set_id,
             chain_tip_height: chain_tip.block_height,
-            epoch_key,
         };
         let msg = Payload::from(readiness)
             .to_message(chain_tip.block_hash)
-            .sign_ecdsa(&config.private_key);
+            .sign_ecdsa(&self.context.config().signer.private_key);
 
         self.network.broadcast(msg).await
     }
 
-    /// Return our epoch key for the epoch at `chain_tip` if a rotation
-    /// through `sbtc-settlement` is due, recording it.
-    ///
-    /// A rotation is due when the registry's size or threshold differs
-    /// from our configuration, or it lacks an epoch key that a configured
-    /// signer announced for this epoch. Our own key is one of them, so a
-    /// new epoch or joining the set starts a rotation, and a key from a
-    /// signer that joined makes the others send theirs.
-    async fn due_epoch_key(
-        &self,
-        chain_tip: &BitcoinBlockRef,
-    ) -> Result<Option<EpochKeyAnnouncement>, Error> {
-        let config = &self.context.config().signer;
-        let state = self.context.state();
-        let Some(rotation) = config.signer_key_rotation.as_ref() else {
-            return Ok(None);
-        };
-        let Some(registry) = state.registry_signer_set_info() else {
-            return Ok(None);
-        };
-        let pox = self.context.get_stacks_client().get_pox_info().await?;
-        let Some(epoch) = pox.key_epoch_at_tip(chain_tip.block_height) else {
-            return Ok(None);
-        };
-        let signer_set = &config.bootstrap_signing_set;
-        let announcement = EpochKeyAnnouncement::new(
-            &SecretKey::from(config.private_key),
-            &rotation.signer_key_seed.epoch_key(epoch)?,
-            epoch,
-        );
-        state.record_epoch_key_announcement(config.public_key(), announcement, signer_set);
-
-        let same_shape = registry.signer_set.len() == signer_set.len()
-            && registry.signatures_required == config.bootstrap_signatures_required;
-        let announced = state.announced_epoch_keys(epoch, signer_set);
-        let is_due = !same_shape || !announced.is_subset(&registry.signer_set);
-        Ok(is_due.then_some(announcement))
-    }
-
     /// Record a peer's readiness message.
-    ///
-    /// We discard a message whose epoch key is from a signer outside our
-    /// configured set or for another epoch than the one at our chain tip.
     #[tracing::instrument(skip_all, fields(
         sender = %msg.signer_public_key,
         bitcoin_tip_hash = %msg.bitcoin_chain_tip,
     ))]
-    async fn record_rotation_readiness(&self, msg: &Signed<SignerMessage>) -> Result<(), Error> {
+    fn record_rotation_readiness(&self, msg: &Signed<SignerMessage>) {
         let Payload::RotationReadiness(readiness) = &msg.payload else {
-            return Ok(());
+            return;
         };
-        let config = &self.context.config().signer;
-        let state = self.context.state();
-        if let Some(announcement) = &readiness.epoch_key {
-            let signer_set = &config.bootstrap_signing_set;
-            if !signer_set.contains(&msg.signer_public_key) {
-                return Ok(());
-            }
-            let Some(chain_tip) = state.bitcoin_chain_tip() else {
-                return Ok(());
-            };
-            if !config.is_signer_key_rotation_active(chain_tip.block_height) {
-                return Ok(());
-            }
-            let pox = self.context.get_stacks_client().get_pox_info().await?;
-            if pox.key_epoch_at_tip(chain_tip.block_height) != Some(announcement.epoch) {
-                tracing::debug!(epoch = %announcement.epoch.height(), "discarding readiness for another epoch");
-                return Ok(());
-            }
-            announcement.verify(&msg.signer_public_key.into())?;
-            state.record_epoch_key_announcement(msg.signer_public_key, *announcement, signer_set);
-        }
-
         let chain_tip = BitcoinBlockRef {
             block_hash: msg.bitcoin_chain_tip,
             block_height: readiness.chain_tip_height,
         };
         tracing::info!(key_set_id = %readiness.key_set_id, "received rotation readiness");
-        state.record_rotation_readiness(msg.signer_public_key, chain_tip, readiness.key_set_id);
-        Ok(())
+        self.context.state().record_rotation_readiness(
+            msg.signer_public_key,
+            chain_tip,
+            readiness.key_set_id,
+        );
     }
 }
 
@@ -268,21 +167,12 @@ mod tests {
     use fake::Fake as _;
     use fake::Faker;
 
-    use sbtc::signer_utxo_keys::KeyEpoch;
-    use sbtc::signer_utxo_keys::SignerKeySeed;
-
     use super::*;
-    use crate::bitcoin::MockBitcoinInteract;
-    use crate::config::SignerKeyRotationConfig;
-    use crate::emily_client::MockEmilyInteract;
     use crate::keys::PrivateKey;
     use crate::keys::PublicKey;
     use crate::network::InMemoryNetwork;
-    use crate::stacks::api::MockStacksInteract;
-    use crate::stacks::api::PoxResponse;
     use crate::stacks::api::SignerSetInfo;
     use crate::storage::DbWrite as _;
-    use crate::storage::memory::SharedStore;
     use crate::storage::model::BitcoinBlock;
     use crate::storage::model::BitcoinBlockHash;
     use crate::testing;
@@ -364,7 +254,6 @@ mod tests {
             let expected = RotationReadiness {
                 key_set_id: event_loop.context.state().configured_key_set_id().unwrap(),
                 chain_tip_height: chain_tip.block_height,
-                epoch_key: None,
             };
             assert_eq!(msg.signer_public_key, public_key);
             assert_eq!(msg.bitcoin_chain_tip, chain_tip.block_hash);
@@ -401,7 +290,6 @@ mod tests {
         let readiness = RotationReadiness {
             key_set_id: state.configured_key_set_id().unwrap(),
             chain_tip_height: message_tip.block_height,
-            epoch_key: None,
         };
         let peer_key = PrivateKey::new(&mut rng);
         let msg = Payload::from(readiness)
@@ -422,140 +310,6 @@ mod tests {
 
         let expected = HashMap::from([(message_tip.block_hash, 1)]);
         assert_eq!(state.rotation_readiness_tips(), expected);
-    }
-
-    /// Build a context for signer `private_key` with key rotation
-    /// configured, whose chain tip is in the epoch at height 3150.
-    async fn epoch_context(
-        private_key: PrivateKey,
-        signer_set: BTreeSet<PublicKey>,
-    ) -> TestContext<
-        SharedStore,
-        WrappedMock<MockBitcoinInteract>,
-        WrappedMock<MockStacksInteract>,
-        WrappedMock<MockEmilyInteract>,
-    > {
-        let context = TestContext::builder()
-            .with_in_memory_storage()
-            .with_mocked_clients()
-            .modify_settings(|settings| {
-                settings.signer.private_key = private_key;
-                settings.signer.bootstrap_signing_set = signer_set;
-                settings.signer.bootstrap_signatures_required = 1;
-                settings.signer.signer_key_rotation = Some(SignerKeyRotationConfig {
-                    signer_key_seed: [1; 32].into(),
-                    activation_height: 0_u64.into(),
-                    settlement_deployer: None,
-                });
-            })
-            .build();
-        context
-            .with_stacks_client(|client| {
-                client.expect_get_pox_info().returning(|| {
-                    let pox: PoxResponse = serde_json::from_value(serde_json::json!({
-                        "first_burnchain_block_height": 0,
-                        "reward_cycle_length": 2100,
-                        "current_burnchain_block_height": 3200,
-                        "epochs": [],
-                    }))
-                    .unwrap();
-                    Box::pin(async { Ok(pox) })
-                });
-            })
-            .await;
-        context.state().set_bitcoin_chain_tip(BitcoinBlockRef {
-            block_hash: Faker.fake(),
-            block_height: 3200_u64.into(),
-        });
-        context
-    }
-
-    /// We keep a peer's epoch key only for the epoch at our chain tip, and
-    /// discard the whole message otherwise.
-    #[test_case::test_case(3150, true; "the epoch at our chain tip")]
-    #[test_case::test_case(1050, false; "an earlier epoch")]
-    #[tokio::test]
-    async fn readiness_for_another_epoch_is_discarded(epoch_height: u64, is_kept: bool) {
-        let mut rng = testing::get_rng();
-        let peer_key = PrivateKey::new(&mut rng);
-        let peer = PublicKey::from_private_key(&peer_key);
-        let private_key = PrivateKey::new(&mut rng);
-        let signer_set = BTreeSet::from([PublicKey::from_private_key(&private_key), peer]);
-        let context = epoch_context(private_key, signer_set.clone()).await;
-        let event_loop = RotationReadinessEventLoop {
-            context: context.clone(),
-            network: InMemoryNetwork::new().connect(),
-        };
-
-        let epoch = KeyEpoch::from_height(epoch_height);
-        let epoch_key = SignerKeySeed::from([2; 32]).epoch_key(epoch).unwrap();
-        let announcement = EpochKeyAnnouncement::new(&peer_key.into(), &epoch_key, epoch);
-        let readiness = RotationReadiness {
-            key_set_id: context.state().configured_key_set_id().unwrap(),
-            chain_tip_height: 3200_u64.into(),
-            epoch_key: Some(announcement),
-        };
-        let msg = Payload::from(readiness)
-            .to_message(Faker.fake())
-            .sign_ecdsa(&peer_key);
-        event_loop.record_rotation_readiness(&msg).await.unwrap();
-
-        let state = context.state();
-        let announced = state.announced_epoch_keys(epoch, &signer_set);
-        assert_eq!(announced.contains(&announcement.epoch_key.into()), is_kept);
-        assert_eq!(state.rotation_readiness_tips().len(), usize::from(is_kept));
-    }
-
-    /// Cases for whether a rotation through sbtc-settlement is due.
-    #[derive(Debug, Clone, Copy)]
-    enum Registry {
-        /// The registry holds our network key, as before the first
-        /// rotation.
-        NetworkKey,
-        /// The registry holds our epoch key for the epoch at our tip.
-        EpochKey,
-        /// The registry holds our epoch key with another threshold.
-        OtherThreshold,
-    }
-
-    /// We send our epoch key while the registry does not hold the epoch
-    /// keys of our configured signer set and threshold.
-    #[test_case::test_case(Registry::NetworkKey, true; "new epoch")]
-    #[test_case::test_case(Registry::EpochKey, false; "registry matches")]
-    #[test_case::test_case(Registry::OtherThreshold, true; "configuration differs")]
-    #[tokio::test]
-    async fn epoch_key_is_sent_while_the_registry_differs(registry: Registry, is_due: bool) {
-        let mut rng = testing::get_rng();
-        let private_key = PrivateKey::new(&mut rng);
-        let public_key = PublicKey::from_private_key(&private_key);
-        let context = epoch_context(private_key, BTreeSet::from([public_key])).await;
-        let epoch = KeyEpoch::from_height(3150);
-        let epoch_key = SignerKeySeed::from([1; 32]).epoch_key(epoch).unwrap();
-        let epoch_key = PublicKey::from(epoch_key.public_key(secp256k1::SECP256K1));
-        let (signer_set, signatures_required) = match registry {
-            Registry::NetworkKey => (BTreeSet::from([public_key]), 1),
-            Registry::EpochKey => (BTreeSet::from([epoch_key]), 1),
-            Registry::OtherThreshold => (BTreeSet::from([epoch_key]), 2),
-        };
-        context
-            .state()
-            .update_registry_signer_set_info(SignerSetInfo {
-                aggregate_key: Faker.fake_with_rng(&mut rng),
-                signer_set,
-                signatures_required,
-            });
-        let event_loop = RotationReadinessEventLoop {
-            context: context.clone(),
-            network: InMemoryNetwork::new().connect(),
-        };
-
-        let chain_tip = context.state().bitcoin_chain_tip().unwrap();
-        let announcement = event_loop.due_epoch_key(&chain_tip).await.unwrap();
-        assert_eq!(announcement.is_some(), is_due);
-        if let Some(announcement) = announcement {
-            assert_eq!(PublicKey::from(announcement.epoch_key), epoch_key);
-            announcement.verify(&public_key.into()).unwrap();
-        }
     }
 
     /// Readiness cases for the counting test.

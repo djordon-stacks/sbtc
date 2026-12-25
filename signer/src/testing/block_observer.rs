@@ -39,7 +39,6 @@ use crate::stacks::api::AccountInfo;
 use crate::stacks::api::FeePriority;
 use crate::stacks::api::GetNodeInfoResponse;
 use crate::stacks::api::GetTenureInfoResponse;
-use crate::stacks::api::PoxResponse;
 use crate::stacks::api::SignerSetInfo;
 use crate::stacks::api::StacksBlockHeader;
 use crate::stacks::api::StacksEpochStatus;
@@ -246,18 +245,7 @@ impl BitcoinInteract for TestHarness {
         }))
     }
 
-    async fn get_tx(
-        &self,
-        txid: &bitcoin::Txid,
-        _: &BlockHash,
-    ) -> Result<Option<bitcoin::Transaction>, Error> {
-        Ok(self.deposits.get(txid).map(|(resp, _)| resp.tx.clone()))
-    }
-
-    async fn get_tx_with_index(
-        &self,
-        txid: &bitcoin::Txid,
-    ) -> Result<Option<GetTxResponse>, Error> {
+    async fn get_tx(&self, txid: &bitcoin::Txid) -> Result<Option<GetTxResponse>, Error> {
         Ok(self.deposits.get(txid).cloned().map(|(resp, _)| resp))
     }
 
@@ -502,10 +490,6 @@ impl StacksInteract for TestHarness {
         Ok(500_000)
     }
 
-    async fn get_pox_info(&self) -> Result<PoxResponse, Error> {
-        unimplemented!()
-    }
-
     async fn get_epoch_status(&self) -> Result<StacksEpochStatus, Error> {
         // Current burnchain (Bitcoin) height from the last Bitcoin block we have.
         let current = self
@@ -569,26 +553,14 @@ impl StacksInteract for TestHarness {
     async fn get_settlement_expiry_height(
         &self,
         _: &StacksAddress,
-    ) -> Result<Option<BitcoinBlockHeight>, Error> {
-        Ok(None)
+    ) -> Result<BitcoinBlockHeight, Error> {
+        Ok(0_u64.into())
     }
 
     async fn get_first_screened_request(
         &self,
         _: &StacksAddress,
     ) -> Result<Option<FirstScreenedRequest>, Error> {
-        Ok(None)
-    }
-
-    async fn get_key_set_count(&self, _: &StacksAddress) -> Result<u64, Error> {
-        Ok(0)
-    }
-
-    async fn get_active_protocol(
-        &self,
-        _: &StacksAddress,
-        _: sbtc::settlement::ProtocolRole,
-    ) -> Result<Option<clarity::vm::types::PrincipalData>, Error> {
         Ok(None)
     }
 }

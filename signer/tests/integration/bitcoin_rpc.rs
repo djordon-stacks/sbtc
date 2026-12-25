@@ -26,6 +26,7 @@ mod serial {
     use bitcoincore_rpc_json::Utxo;
     use fake::{Fake as _, Faker};
     use rand::rngs::OsRng;
+    use sbtc::settlement::SettlementProof;
     use sbtc::testing::regtest;
     use sbtc::testing::regtest::AsUtxo as _;
     use sbtc::testing::regtest::Recipient;
@@ -90,7 +91,7 @@ mod serial {
         let outpoint = faucet.send_to(500_000, &signer.address);
         let vout = outpoint.vout as usize;
 
-        let response = client.get_tx_with_index(&outpoint.txid).unwrap().unwrap();
+        let response = client.get_tx(&outpoint.txid).unwrap().unwrap();
         // Let's make sure we got the right transaction
         assert_eq!(response.tx.compute_txid(), outpoint.txid);
         assert_eq!(response.tx.output[vout].value.to_sat(), 500_000);
@@ -102,7 +103,7 @@ mod serial {
         // Now let's confirm it and try again
         faucet.generate_blocks(1);
 
-        let response = client.get_tx_with_index(&outpoint.txid).unwrap().unwrap();
+        let response = client.get_tx(&outpoint.txid).unwrap().unwrap();
         // Let's make sure we got the right transaction
         assert_eq!(response.tx.compute_txid(), outpoint.txid);
         assert_eq!(response.tx.output[vout].value.to_sat(), 500_000);
@@ -160,7 +161,7 @@ mod serial {
         let outpoint = faucet.send_to(500_000, &signer.address);
         let vout = outpoint.vout as usize;
 
-        let response = client.get_tx_with_index(&outpoint.txid).unwrap().unwrap();
+        let response = client.get_tx(&outpoint.txid).unwrap().unwrap();
         // Let's make sure we got the right transaction
         assert_eq!(response.tx.compute_txid(), outpoint.txid);
         assert_eq!(response.tx.output[vout].value.to_sat(), 500_000);
@@ -181,10 +182,10 @@ mod serial {
         assert_eq!(response.tx.output[vout].value.to_sat(), 500_000);
     }
 
-    /// A confirmed transaction is found in its block, and not in another
-    /// block or under another txid.
+    /// Bitcoin Core proves that a confirmed transaction is in its block, and
+    /// has no proof for another block or txid.
     #[test]
-    fn btc_client_gets_transaction_in_block() {
+    fn btc_client_gets_transaction_proof() {
         let client = BitcoinCoreClient::new(
             regtest::BITCOIN_CORE_RPC_ENDPOINT,
             regtest::BITCOIN_CORE_RPC_USERNAME.to_string(),
@@ -198,16 +199,22 @@ mod serial {
         let outpoint = faucet.send_to(500_000, &signer.address);
         let block_hash = faucet.generate_blocks(1).pop().unwrap();
 
-        let tx = client.get_tx(&outpoint.txid, &block_hash).unwrap().unwrap();
-        assert_eq!(tx.compute_txid(), outpoint.txid);
-        assert_eq!(tx.output[outpoint.vout as usize].value.to_sat(), 500_000);
+        let merkle_block = client
+            .get_tx_out_proof(&outpoint.txid, &block_hash)
+            .unwrap()
+            .unwrap();
+        assert_eq!(merkle_block.header.block_hash(), block_hash);
+        let proof = SettlementProof::from_merkle_block(&merkle_block, &outpoint.txid).unwrap();
+        assert!(proof.proves(&outpoint.txid));
 
         let fake_block_hash: BitcoinBlockHash = Faker.fake_with_rng(&mut OsRng);
-        let response = client.get_tx(&outpoint.txid, &fake_block_hash).unwrap();
+        let response = client
+            .get_tx_out_proof(&outpoint.txid, &fake_block_hash)
+            .unwrap();
         assert!(response.is_none());
 
         let fake_txid: BitcoinTxId = Faker.fake_with_rng(&mut OsRng);
-        let response = client.get_tx(&fake_txid, &block_hash).unwrap();
+        let response = client.get_tx_out_proof(&fake_txid, &block_hash).unwrap();
         assert!(response.is_none());
     }
 
@@ -232,7 +239,7 @@ mod serial {
         // coins have been mined to.
         let outpoint = faucet.send_to(500_000, &signer.address);
         //
-        let _ = client.get_tx_with_index(&outpoint.txid).unwrap();
+        let _ = client.get_tx(&outpoint.txid).unwrap();
 
         // Now let's confirm it and try again
         let block_hash = faucet.generate_blocks(1).pop().unwrap();
@@ -264,7 +271,7 @@ mod serial {
         let _ = regtest::initialize_blockchain();
         let txid = bitcoin::Txid::all_zeros();
 
-        assert!(client.get_tx_with_index(&txid).unwrap().is_none());
+        assert!(client.get_tx(&txid).unwrap().is_none());
     }
 
     /// bitcoin-core will return a fee rate estimate if there are enough

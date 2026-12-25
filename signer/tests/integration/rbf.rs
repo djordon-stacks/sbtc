@@ -4,6 +4,7 @@ mod serial {
     use bitcoin::OutPoint;
     use bitcoin::ScriptBuf;
     use bitcoin::Txid;
+    use bitcoin::absolute::LockTime;
     use bitcoincore_rpc::Client;
     use bitcoincore_rpc::Error as BtcRpcError;
     use bitcoincore_rpc::RpcApi as _;
@@ -231,7 +232,7 @@ mod serial {
                 // The value here isn't important, but it matches what happens
                 // in Nakamoto testnet.
                 magic_bytes: *b"T3",
-                settlement: None,
+                lock_time: LockTime::ZERO,
             },
             accept_threshold: failure_threshold,
             num_signers: 2 * failure_threshold,

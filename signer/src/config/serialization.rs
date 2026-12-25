@@ -2,7 +2,6 @@ use std::{net::IpAddr, str::FromStr as _};
 
 use clarity::{types::chainstate::StacksAddress, vm::types::PrincipalData};
 use libp2p::Multiaddr;
-use sbtc::signer_utxo_keys::SignerKeySeed;
 use serde::{Deserialize as _, Deserializer};
 use url::Url;
 
@@ -196,19 +195,6 @@ where
         .map(StacksAddress::from)
         .map(Some)
         .map_err(serde::de::Error::custom)
-}
-
-/// Parse a hex-encoded 32-byte signer key seed.
-pub fn signer_key_seed_deserializer<'de, D>(des: D) -> Result<SignerKeySeed, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let literal = String::deserialize(des)?;
-    let bytes = hex::decode(&literal).map_err(serde::de::Error::custom)?;
-    let seed: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| serde::de::Error::custom("the signer key seed must be 32 bytes"))?;
-    Ok(seed.into())
 }
 
 #[cfg(test)]

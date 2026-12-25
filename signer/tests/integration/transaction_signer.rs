@@ -3,6 +3,7 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use bitcoin::OutPoint;
+use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash as _;
 use bitcoincore_rpc::RpcApi as _;
 use fake::Fake as _;
@@ -522,7 +523,7 @@ async fn assert_should_be_able_to_handle_sbtc_requests() {
     };
 
     let sbtc_state = signer::bitcoin::utxo::SignerBtcState {
-        settlement: None,
+        lock_time: LockTime::ZERO,
         output_key_set: SignerUtxoKeySet::V1(setup.aggregated_signer.keypair.public_key().into()),
         utxo: ctx
             .get_storage()

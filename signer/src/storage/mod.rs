@@ -19,7 +19,6 @@ use std::future::Future;
 
 use libp2p::Multiaddr;
 use libp2p::PeerId;
-use sbtc::signer_utxo_keys::BitcoinSignerKeySet;
 
 use crate::bitcoin::utxo::SignerUtxo;
 use crate::bitcoin::validation::DepositRequestReport;
@@ -494,7 +493,8 @@ pub trait DbRead {
     /// request.
     ///
     /// These requests only require a `complete-deposit` contract call
-    /// before they are considered fulfilled.
+    /// before they are considered fulfilled. Requests in settlement sweeps
+    /// are left out, since `sbtc-settlement` settles them.
     fn get_swept_deposit_requests(
         &self,
         bitcoin_chain_tip: &model::BitcoinBlockHash,
@@ -507,7 +507,8 @@ pub trait DbRead {
     /// request.
     ///
     /// These requests only require a `accept-withdrawal-request` contract
-    /// call before they are considered fulfilled.
+    /// call before they are considered fulfilled. Requests in settlement
+    /// sweeps are left out, since `sbtc-settlement` settles them.
     fn get_swept_withdrawal_requests(
         &self,
         bitcoin_chain_tip: &model::BitcoinBlockHash,
@@ -532,12 +533,6 @@ pub trait DbRead {
     /// Returns the list of stored peers.
     fn get_p2p_peers(&self) -> impl Future<Output = Result<Vec<model::P2PPeer>, Error>> + Send;
 
-    /// Return the witness script of a v3 key set.
-    fn get_signer_utxo_key_set(
-        &self,
-        key_set_id: &model::KeySetId,
-    ) -> impl Future<Output = Result<Option<BitcoinSignerKeySet>, Error>> + Send;
-
     /// Find the canonical sweep spending `prevout` at or above `min_height`.
     fn get_canonical_sweep_spending(
         &self,
@@ -545,17 +540,19 @@ pub trait DbRead {
         min_height: BitcoinBlockHeight,
         prevout: &bitcoin::OutPoint,
     ) -> impl Future<Output = Result<Option<model::BitcoinTxRef>, Error>> + Send;
+
+    /// Return the first settlement sweep on the canonical chain and the
+    /// signers' UTXO it spent, or `None` if there is no such sweep confirmed
+    /// at or above `min_height`.
+    fn get_first_settlement_sweep(
+        &self,
+        chain_tip: &model::BitcoinBlockHash,
+        min_height: BitcoinBlockHeight,
+    ) -> impl Future<Output = Result<Option<model::FirstSettlementSweep>, Error>> + Send;
 }
 
 /// Represents the ability to write data to the signer storage.
 pub trait DbWrite {
-    /// Persist a v3 key set: its row in the signer key sets, so its UTXO
-    /// is recognized, and its witness script.
-    fn write_signer_utxo_key_set(
-        &self,
-        key_set: &BitcoinSignerKeySet,
-    ) -> impl Future<Output = Result<(), Error>> + Send;
-
     /// Persist a signer key set, leaving an existing identical identifier in place.
     fn write_signer_key_set(
         &self,

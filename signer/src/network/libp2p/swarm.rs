@@ -1174,7 +1174,7 @@ mod tests {
             max_votes_against,
             max_needs_signature,
             InputSigners::unconstrained(),
-            OpReturnVersion::V2.withdrawal_id_capacity(),
+            OpReturnVersion::V2,
         );
         let request_package: Vec<TxRequestIds> = bags
             .map(|bag| TxRequestIds::from(&crate::bitcoin::utxo::Requests::new(bag)))

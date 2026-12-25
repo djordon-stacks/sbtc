@@ -7,6 +7,7 @@ use crate::GOSSIPSUB_MAX_TRANSMIT_SIZE;
 use crate::GOSSIPSUB_READ_BUFFER_SLACK;
 use crate::MAX_MEMPOOL_PACKAGE_SIZE;
 use crate::MAX_MEMPOOL_PACKAGE_TX_COUNT;
+use crate::bitcoin::op_return::OpReturnVersion;
 
 use super::utxo::ABSOLUTE_MAX_BASE_TX_VSIZE;
 use super::utxo::InputSigners;
@@ -133,7 +134,8 @@ const PACKAGE_MAX_VSIZE: u64 = ((MAX_MEMPOOL_PACKAGE_SIZE as f64
 ///    every input must still have enough signers
 /// 2. The number of items requiring signatures cannot exceed
 ///    `max_needs_signature`
-/// 3. Withdrawal IDs must fit within the OP_RETURN size limit (~77 bytes)
+/// 3. Withdrawal IDs must fit within the OP_RETURN size limit (~77 bytes),
+///    and settlement sweeps also limit their number
 /// 4. The total virtual size across all bags must not exceed
 ///    [`PACKAGE_MAX_VSIZE`]
 ///
@@ -144,8 +146,9 @@ const PACKAGE_MAX_VSIZE: u64 = ((MAX_MEMPOOL_PACKAGE_SIZE as f64
 ///   bag
 /// - `signer_utxo_signers`: The signers that can sign for the signers'
 ///   UTXO, which the first bag spends
-/// - `max_op_return_size`: The bytes of `OP_RETURN` data each sweep has
-///   for encoded withdrawal IDs, which depends on its `OP_RETURN` version
+/// - `op_return_version`: The `OP_RETURN` version of the sweeps, which
+///   limits the number of withdrawals in each one and the size of their
+///   encoded IDs
 ///
 /// ## Notes
 /// - Items that exceed constraints individually are silently ignored
@@ -158,7 +161,7 @@ pub fn compute_optimal_packages<I, T>(
     max_votes_against: u32,
     max_needs_signature: u16,
     signer_utxo_signers: InputSigners,
-    max_op_return_size: usize,
+    op_return_version: OpReturnVersion,
 ) -> impl Iterator<Item = Vec<T>>
 where
     I: IntoIterator<Item = T>,
@@ -169,7 +172,8 @@ where
     // Create config and packager
     let mut config =
         PackagerConfig::new(max_votes_against, max_needs_signature, signer_utxo_signers);
-    config.max_op_return_size = max_op_return_size;
+    config.max_op_return_size = op_return_version.withdrawal_id_capacity();
+    config.max_withdrawals = op_return_version.max_withdrawals();
     let mut packager = BestFitPackager::new(config);
 
     for item in items {
@@ -275,6 +279,8 @@ struct PackagerConfig {
     /// Enforcement of this limit prevents transaction rejection due to
     /// oversized OP_RETURN outputs.
     max_op_return_size: usize,
+    /// Maximum number of withdrawals in a bag.
+    max_withdrawals: usize,
     /// Maximum total serialized size of request identifiers across all
     /// bags, in bytes when serialized as a `BitcoinPreSignRequest`.
     ///
@@ -308,6 +314,7 @@ impl PackagerConfig {
             signer_utxo_signers,
             max_total_vsize: PACKAGE_MAX_VSIZE,
             max_op_return_size: OP_RETURN_AVAILABLE_SIZE,
+            max_withdrawals: usize::MAX,
             max_total_presign_size: MAX_PRESIGN_REQUEST_SIZE,
         }
     }
@@ -410,7 +417,8 @@ where
     /// 1. Combined votes against ≤ max_votes_against, and every input
     ///    still has enough signers
     /// 2. Combined signature requirements ≤ max_signatures
-    /// 3. Withdrawal ID (if any) fits within remaining OP_RETURN space
+    /// 3. Withdrawal ID (if any) fits within remaining OP_RETURN space,
+    ///    and the bag has room for another withdrawal
     ///
     /// ## Parameters
     /// - `item`: Item to check for compatibility
@@ -464,13 +472,14 @@ where
     /// - `item`: Item to check for withdrawal ID compatibility
     ///
     /// ## Returns
-    /// `true` if the item's withdrawal ID can fit in this bag's OP_RETURN.
+    /// `true` if the item is not a withdrawal, or if the bag has room for
+    /// another withdrawal and its ID can fit in this bag's OP_RETURN.
     fn withdrawal_id_compatible(&self, item: &T) -> bool {
         let Some(id) = item.withdrawal_id() else {
             return true;
         };
 
-        self.can_add_withdrawal_id(id)
+        self.withdrawal_ids.len() < self.config.max_withdrawals && self.can_add_withdrawal_id(id)
     }
 
     /// Calculate compatibility score between item and bag (smaller is better).
@@ -974,7 +983,7 @@ mod tests {
             case.max_votes_against,
             case.max_needs_signature,
             InputSigners::unconstrained(),
-            OP_RETURN_AVAILABLE_SIZE,
+            OpReturnVersion::V2,
         );
         let collection = ans.collect::<Vec<_>>();
         let iter = collection
@@ -1025,7 +1034,7 @@ mod tests {
             max_votes_against,
             max_needs_signature,
             InputSigners::unconstrained(),
-            OP_RETURN_AVAILABLE_SIZE,
+            OpReturnVersion::V2,
         )
         .collect::<Vec<_>>();
 
@@ -1036,7 +1045,7 @@ mod tests {
             max_votes_against,
             max_needs_signature,
             InputSigners::unconstrained(),
-            OP_RETURN_AVAILABLE_SIZE,
+            OpReturnVersion::V2,
         )
         .collect::<Vec<_>>();
 
@@ -1398,7 +1407,7 @@ mod tests {
             1,
             5,
             InputSigners::unconstrained(),
-            OP_RETURN_AVAILABLE_SIZE,
+            OpReturnVersion::V2,
         )
         .collect::<Vec<_>>();
 

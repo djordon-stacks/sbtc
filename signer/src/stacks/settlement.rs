@@ -1,44 +1,48 @@
 //! Stacks transactions for the settlement contracts.
 //!
-//! The signers deploy the settlement contracts and hand the deposit,
-//! withdrawal, and governance roles over to them through their multisig
-//! wallet. Governance moves last, after the role contracts are ready. The
-//! signers call `settle` for each
-//! confirmed sweep, and `reject` for expired withdrawal requests, from the
-//! same wallet, though anyone can call both.
+//! The signers deploy the settlement contracts from their multisig wallet as
+//! soon as they are configured. From the activation height their sweeps are
+//! settlement sweeps. Once one confirms, a single `activate` call moves the
+//! deposit, withdrawal and governance roles to the settlement contracts.
+//! The original contracts cannot complete a request after that, so it also
+//! waits until everything in earlier kinds of sweeps is completed through
+//! them.
+//!
+//! The signers call `settle` for each confirmed settlement sweep, and
+//! `reject` for expired withdrawal requests, from the same wallet, though
+//! anyone can call both.
 //!
 //! See `contracts/SETTLEMENT.md` for the contracts' interface.
 
-use std::collections::HashSet;
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use bitcoin::OutPoint;
+use bitcoin::TxOut;
+use bitcoin::Txid;
 use bitcoin::hashes::Hash as _;
-use bitcoin::hashes::sha256d;
 use blockstack_lib::chainstate::stacks::TransactionPayload;
 use blockstack_lib::chainstate::stacks::TransactionPostConditionMode;
 use blockstack_lib::chainstate::stacks::TransactionSmartContract;
 use blockstack_lib::types::chainstate::StacksAddress;
 use blockstack_lib::util_lib::strings::StacksString;
-use clarity::codec::StacksMessageCodec as _;
 use clarity::vm::ClarityName;
 use clarity::vm::ContractName;
 use clarity::vm::Value as ClarityValue;
 use clarity::vm::types::BuffData;
 use clarity::vm::types::PrincipalData;
-use clarity::vm::types::QualifiedContractIdentifier;
 use clarity::vm::types::SequenceData;
-use clarity::vm::types::StandardPrincipalData;
 use clarity::vm::types::TupleData;
-use sbtc::settlement::MAX_MERKLE_BRANCH_LENGTH;
-use sbtc::settlement::ProtocolRole;
-use sbtc::settlement::SettledDeposit;
-use sbtc::settlement::SettlementData;
-use sbtc::settlement::SettlementProof;
-use sbtc::settlement::parse_op_return;
+use clarity::vm::types::TupleTypeSignature;
+use clarity::vm::types::TypeSignature;
+use sbtc::deposits::has_supported_contract_name;
+use sbtc::settlement::SettleArgs;
+use sbtc::settlement::txid_stacks_bytes;
 
 use crate::bitcoin::BitcoinInteract as _;
-use crate::bitcoin::utxo::TxDeconstructor as _;
 use crate::context::Context;
+use crate::emily_client::EmilyInteract as _;
 use crate::error::Error;
 use crate::stacks::api::StacksInteract as _;
 use crate::stacks::contracts::AsContractCall;
@@ -46,9 +50,37 @@ use crate::stacks::contracts::AsTxPayload;
 use crate::stacks::contracts::ReqContext;
 use crate::stacks::contracts::SmartContract;
 use crate::stacks::contracts::StacksTxPostConditions;
+use crate::stacks::wallet::SignerWallet;
 use crate::storage::DbRead as _;
+use crate::storage::model::BitcoinBlockHash;
 use crate::storage::model::BitcoinBlockHeight;
 use crate::storage::model::BitcoinBlockRef;
+use crate::storage::model::BitcoinTxRef;
+use crate::storage::model::ToLittleEndianOrder as _;
+
+// The field names of the signers' UTXO tuple. `ClarityName::from` panics if
+// its input is not a valid Clarity name. These are constants and
+// `settlement_utxo_round_trips_through_clarity` evaluates them all, so they
+// cannot panic in production.
+static TXID: LazyLock<ClarityName> = LazyLock::new(|| ClarityName::from("txid"));
+static VOUT: LazyLock<ClarityName> = LazyLock::new(|| ClarityName::from("vout"));
+static HEIGHT: LazyLock<ClarityName> = LazyLock::new(|| ClarityName::from("height"));
+static AMOUNT: LazyLock<ClarityName> = LazyLock::new(|| ClarityName::from("amount"));
+
+/// The type of the signers' UTXO in `sbtc-settlement`.
+///
+/// `TupleTypeSignature::try_from` only fails if the map is empty, the type
+/// is nested more than 32 levels deep, or its values could exceed 1 MiB.
+/// This type is far below those limits, and the same test evaluates it.
+static SIGNERS_UTXO_TYPE: LazyLock<TupleTypeSignature> = LazyLock::new(|| {
+    TupleTypeSignature::try_from(BTreeMap::from([
+        (TXID.clone(), TypeSignature::BUFFER_32),
+        (VOUT.clone(), TypeSignature::UIntType),
+        (HEIGHT.clone(), TypeSignature::UIntType),
+        (AMOUNT.clone(), TypeSignature::UIntType),
+    ]))
+    .unwrap()
+});
 
 /// The settlement contracts in the order they are deployed. Each only
 /// refers to the ones before it and to the original sBTC contracts.
@@ -136,18 +168,20 @@ impl AsTxPayload for SettlementContractDeploy {
 }
 
 impl SettlementContractDeploy {
-    /// Check that this signer would deploy this contract now.
-    pub async fn validate<C>(&self, ctx: &C, req_ctx: &ReqContext) -> Result<(), Error>
+    /// Check that this signer would deploy this contract now, from the
+    /// signers' current wallet. This can be before the activation height.
+    pub async fn validate<C>(&self, ctx: &C) -> Result<(), Error>
     where
         C: Context + Send + Sync,
     {
         let config = &ctx.config().signer;
-        if !config.is_signer_key_rotation_active(req_ctx.chain_tip.block_height) {
-            return Err(Error::SignerKeyRotationInactive);
+        if config.settlement.is_none() {
+            return Err(Error::SettlementNotConfigured);
         }
         if !SETTLEMENT_CONTRACTS.contains(&self.contract)
             || self.sbtc_deployer != config.deployer
             || self.deployer != config.settlement_deployer()
+            || &self.deployer != SignerWallet::load(ctx).await?.address()
         {
             return Err(Error::UnexpectedSettlementContractDeploy(Box::new(
                 self.clone(),
@@ -176,16 +210,19 @@ pub struct SettlementUtxo {
 }
 
 impl SettlementUtxo {
-    /// The Clarity value that `set-signers-utxo` takes and
+    /// The Clarity value that `activate` takes and
     /// `get-signers-utxo` returns. The txid is in the displayed order.
     pub fn as_clarity_value(&self) -> ClarityValue {
-        let txid = sbtc::settlement::txid_stacks_bytes(&self.outpoint.txid);
-        tuple(vec![
-            ("txid", buff(txid.to_vec())),
-            ("vout", ClarityValue::UInt(self.outpoint.vout.into())),
-            ("height", ClarityValue::UInt((*self.height).into())),
-            ("amount", ClarityValue::UInt(self.amount.into())),
-        ])
+        let txid = txid_stacks_bytes(&self.outpoint.txid);
+        ClarityValue::Tuple(TupleData {
+            type_signature: SIGNERS_UTXO_TYPE.clone(),
+            data_map: BTreeMap::from([
+                (TXID.clone(), buff(txid.to_vec())),
+                (VOUT.clone(), ClarityValue::UInt(self.outpoint.vout.into())),
+                (HEIGHT.clone(), ClarityValue::UInt((*self.height).into())),
+                (AMOUNT.clone(), ClarityValue::UInt(self.amount.into())),
+            ]),
+        })
     }
 
     /// Parse the value of `get-signers-utxo`.
@@ -225,7 +262,7 @@ impl SettlementUtxo {
         txid.reverse();
         Ok(Some(Self {
             outpoint: OutPoint {
-                txid: bitcoin::Txid::from_byte_array(txid),
+                txid: Txid::from_byte_array(txid),
                 vout: vout.try_into().map_err(|_| invalid())?,
             },
             height: u64::try_from(height).map_err(|_| invalid())?.into(),
@@ -234,21 +271,31 @@ impl SettlementUtxo {
     }
 }
 
-/// The `set-signers-utxo` call of `sbtc-settlement`, made by the signers'
-/// multisig wallet.
+/// The `activate` call of `sbtc-settlement`, made by the signers' multisig
+/// wallet.
 ///
-/// It starts `sbtc-settlement` at the current signers' UTXO. The contract
-/// takes later calls too, to recover from a sweep that cannot settle, but
-/// we only make the first.
+/// It starts `sbtc-settlement` at the signers' UTXO that the first
+/// settlement sweep spends, and moves the deposit, withdrawal and governance
+/// roles to the settlement contracts, all in one call.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
-pub struct SetSignersUtxo {
-    /// The signers' UTXO the first v3 sweep spends.
+pub struct ActivateSettlement {
+    /// The signers' UTXO that the first settlement sweep spends.
     pub utxo: SettlementUtxo,
+    /// The height of the block that confirmed the first settlement sweep.
+    pub sweep_block_height: BitcoinBlockHeight,
+    /// The hash of the block that confirmed the first settlement sweep.
+    ///
+    /// A reorg can put this call back in the mempool and confirm another
+    /// sweep of the UTXO, one of an earlier kind. If this call then
+    /// succeeded, no contract could complete that sweep's requests. The
+    /// reorg changes this hash, which makes this call fail. The same holds
+    /// for a reorg of any sweep before this one.
+    pub sweep_block_hash: BitcoinBlockHash,
     /// The address that deployed `sbtc-settlement`.
     pub deployer: StacksAddress,
 }
 
-impl AsTxPayload for SetSignersUtxo {
+impl AsTxPayload for ActivateSettlement {
     fn tx_payload(&self) -> TransactionPayload {
         TransactionPayload::ContractCall(self.as_contract_call())
     }
@@ -257,36 +304,42 @@ impl AsTxPayload for SetSignersUtxo {
     }
 }
 
-impl AsContractCall for SetSignersUtxo {
+impl AsContractCall for ActivateSettlement {
     const CONTRACT_NAME: &'static str = "sbtc-settlement";
-    const FUNCTION_NAME: &'static str = "set-signers-utxo";
+    const FUNCTION_NAME: &'static str = "activate";
 
     fn deployer_address(&self) -> &StacksAddress {
         &self.deployer
     }
 
     fn as_contract_args(&self) -> Vec<ClarityValue> {
-        vec![self.utxo.as_clarity_value()]
+        vec![
+            self.utxo.as_clarity_value(),
+            ClarityValue::UInt((*self.sweep_block_height).into()),
+            buff(self.sweep_block_hash.to_le_bytes().to_vec()),
+        ]
     }
 
-    /// Set the signers' UTXO only when every signer would build the first
-    /// v3 sweep on it, and nothing swept earlier still needs the
-    /// old contracts:
+    /// Activate only when every later sweep is a settlement sweep, and
+    /// nothing swept earlier still needs the original contracts:
     ///
-    /// 1. Signer UTXO rotation is active and `sbtc-settlement` has no
-    ///    signers' UTXO.
-    /// 2. The UTXO is our signers' UTXO at the chain tip, confirmed at
-    ///    `height`, and no transaction in the mempool spends it. Signers
-    ///    make no sweeps after the activation height until the hand-off,
-    ///    so it stays the signers' UTXO.
-    /// 3. No swept deposit or withdrawal still needs its completion.
+    /// 1. The activation height has passed, the settlement contracts are
+    ///    deployed and `sbtc-settlement` is not active yet.
+    /// 2. A settlement sweep has confirmed. The UTXO is the one that the
+    ///    first one spent, and the block is the one that confirmed that
+    ///    sweep. See [`activate_call`].
+    /// 3. The original contracts have completed every request in earlier
+    ///    kinds of sweeps, since they cannot after this call.
     async fn validate<C>(&self, ctx: &C, req_ctx: &ReqContext) -> Result<(), Error>
     where
         C: Context + Send + Sync,
     {
         let config = &ctx.config().signer;
-        if !config.is_signer_key_rotation_active(req_ctx.chain_tip.block_height) {
-            return Err(Error::SignerKeyRotationInactive);
+        if !config.is_settlement_activated(req_ctx.chain_tip.block_height) {
+            return Err(Error::SettlementNotActivated);
+        }
+        if !ctx.state().settlement_contracts_deployed() {
+            return Err(Error::SettlementNotDeployed);
         }
         if self.deployer != config.settlement_deployer() {
             return Err(Error::UnexpectedSettlementDeployer(self.deployer.clone()));
@@ -300,280 +353,119 @@ impl AsContractCall for SetSignersUtxo {
             return Err(Error::SettlementAlreadyInitialized);
         }
 
-        let expected = current_signers_utxo(ctx, &req_ctx.chain_tip).await?;
-        if expected != self.utxo {
-            return Err(Error::UnexpectedSettlementUtxo {
-                proposed: Box::new(self.utxo),
-                expected: Box::new(expected),
+        let expected = activate_call(ctx, &req_ctx.chain_tip).await?;
+        if expected.as_ref() != Some(self) {
+            return Err(Error::UnexpectedActivation {
+                proposed: Box::new(self.clone()),
+                expected: expected.map(Box::new),
             });
         }
 
-        let db = ctx.get_storage();
-        let chain_tip = &req_ctx.chain_tip.block_hash;
-        let stacks_tip = &req_ctx.stacks_chain_tip;
-        let window = req_ctx.context_window;
-        let deposits = db.get_swept_deposit_requests(chain_tip, stacks_tip, window);
-        let withdrawals = db.get_swept_withdrawal_requests(chain_tip, stacks_tip, window);
-        let (deposits, withdrawals) = (deposits.await?.len(), withdrawals.await?.len());
-        if deposits > 0 || withdrawals > 0 {
-            return Err(Error::SweptRequestsNotCompleted { deposits, withdrawals });
-        }
-        Ok(())
+        check_swept_requests_completed(ctx, req_ctx).await
     }
 }
 
-/// Return the signers' UTXO at the chain tip and its confirmation height,
-/// requiring that no mempool transaction spends it.
-pub async fn current_signers_utxo<C>(
-    ctx: &C,
-    chain_tip: &BitcoinBlockRef,
-) -> Result<SettlementUtxo, Error>
+/// Return an error unless the original contracts have completed every
+/// request in a sweep that is not a settlement sweep.
+///
+/// Our database only has the completions in Stacks blocks up to the last
+/// Bitcoin block, so this asks the contract about the rest. That way, the
+/// signers can activate `sbtc-settlement` in the tenure that completes the
+/// last requests.
+pub async fn check_swept_requests_completed<C>(ctx: &C, req_ctx: &ReqContext) -> Result<(), Error>
 where
     C: Context + Send + Sync,
 {
     let db = ctx.get_storage();
-    let utxo = db
-        .get_signer_utxo(&chain_tip.block_hash)
-        .await?
-        .ok_or(Error::MissingSignerUtxo)?;
+    let stacks = ctx.get_stacks_client();
+    let sbtc_deployer = &ctx.config().signer.deployer;
+    let chain_tip = &req_ctx.chain_tip.block_hash;
+    let stacks_tip = &req_ctx.stacks_chain_tip;
+    let window = req_ctx.context_window;
 
-    let bitcoin = ctx.get_bitcoin_client();
-    let spenders = bitcoin
-        .find_mempool_transactions_spending_output(&utxo.outpoint)
-        .await?;
-    if !spenders.is_empty() {
-        return Err(Error::SignerUtxoBeingSpent(utxo.outpoint));
+    let mut deposits = 0;
+    for request in db
+        .get_swept_deposit_requests(chain_tip, stacks_tip, window)
+        .await?
+    {
+        // No contract can mint to these recipients, so waiting for them
+        // would only hold up activation.
+        if !has_supported_contract_name(&request.recipient) {
+            continue;
+        }
+        let outpoint = request.deposit_outpoint();
+        if !stacks
+            .is_deposit_completed(sbtc_deployer, &outpoint)
+            .await?
+        {
+            deposits += 1;
+        }
     }
-    let summary = bitcoin
-        .get_utxo_info(&utxo.outpoint)
+    let mut withdrawals = 0;
+    for request in db
+        .get_swept_withdrawal_requests(chain_tip, stacks_tip, window)
         .await?
-        .ok_or(Error::MissingSignerUtxo)?;
-    let block = db
-        .get_bitcoin_block(&summary.block_hash.into())
-        .await?
-        .ok_or(Error::MissingSignerUtxo)?;
-
-    Ok(SettlementUtxo {
-        outpoint: utxo.outpoint,
-        height: block.block_height,
-        amount: utxo.amount,
-    })
+    {
+        if !stacks
+            .is_withdrawal_completed(sbtc_deployer, request.request_id)
+            .await?
+        {
+            withdrawals += 1;
+        }
+    }
+    if deposits > 0 || withdrawals > 0 {
+        return Err(Error::SweptRequestsNotCompleted { deposits, withdrawals });
+    }
+    Ok(())
 }
 
-/// The steps of the hand-off to the settlement contracts, in order.
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-pub enum HandoffStep {
-    /// Call `sbtc-settlement.set-signers-utxo`.
-    SetSignersUtxo,
-    /// Move this role to its settlement contract.
-    MoveRole(ProtocolRole),
-}
-
-/// The roles that move to the settlement contracts, in order. Governance
-/// moves last so the bootstrap wrapper can perform the hand-off.
-pub const HANDOFF_ROLES: [ProtocolRole; 3] = [
-    ProtocolRole::Deposit,
-    ProtocolRole::Withdrawal,
-    ProtocolRole::Governance,
-];
-
-/// Return the settlement contract that takes over `role`.
-pub fn role_contract(role: ProtocolRole, settlement_deployer: &StacksAddress) -> PrincipalData {
-    let name = match role {
-        ProtocolRole::Governance => SmartContract::SbtcSettlement,
-        ProtocolRole::Deposit => SmartContract::SbtcSettlementDeposit,
-        ProtocolRole::Withdrawal => SmartContract::SbtcSettlementWithdrawal,
-    };
-    let issuer = StandardPrincipalData::from(settlement_deployer.clone());
-    let name = ContractName::from(name.contract_name());
-    PrincipalData::Contract(QualifiedContractIdentifier { issuer, name })
-}
-
-/// Return whether the settlement contract for `role` holds it.
-pub async fn settlement_holds_role<C>(ctx: &C, role: ProtocolRole) -> Result<bool, Error>
-where
-    C: Context,
-{
-    let config = &ctx.config().signer;
-    let active = ctx
-        .get_stacks_client()
-        .get_active_protocol(&config.deployer, role)
-        .await?;
-    Ok(active == Some(role_contract(role, &config.settlement_deployer())))
-}
-
-/// Return whether key rotations go through `sbtc-settlement` at
-/// `chain_tip`: the activation height has passed, `sbtc-settlement` has a
-/// signers' UTXO and it holds the governance role.
-pub async fn settlement_rotates_keys<C>(
+/// Build the `activate` call, which starts `sbtc-settlement` at the signers'
+/// UTXO that the first settlement sweep spent, or return `None` if no
+/// settlement sweep has confirmed.
+///
+/// Before then a sweep of an earlier kind can still spend the signers' UTXO,
+/// and the original contracts could not complete its requests after
+/// `activate`. A sweep that was signed can confirm for as long as its inputs
+/// are unspent, even after it is replaced in our mempool, and we do not
+/// know of every sweep that was signed. A confirmed settlement sweep spends
+/// the UTXO that such a sweep needs.
+pub async fn activate_call<C>(
     ctx: &C,
-    chain_tip: BitcoinBlockHeight,
-) -> Result<bool, Error>
-where
-    C: Context,
-{
-    let config = &ctx.config().signer;
-    if !ctx.state().settlement_active() || !config.is_signer_key_rotation_active(chain_tip) {
-        return Ok(false);
-    }
-    settlement_holds_role(ctx, ProtocolRole::Governance).await
-}
-
-/// Return the next hand-off step given the chain state, or `None` once
-/// the settlement contracts hold all three roles.
-pub async fn next_handoff_step<C>(ctx: &C) -> Result<Option<HandoffStep>, Error>
+    chain_tip: &BitcoinBlockRef,
+) -> Result<Option<ActivateSettlement>, Error>
 where
     C: Context + Send + Sync,
 {
     let config = &ctx.config().signer;
-    let settlement_deployer = config.settlement_deployer();
-    let stacks = ctx.get_stacks_client();
-    if stacks
-        .get_settlement_signers_utxo(&settlement_deployer)
-        .await?
-        .is_none()
-    {
-        return Ok(Some(HandoffStep::SetSignersUtxo));
-    }
-    for role in HANDOFF_ROLES {
-        if !settlement_holds_role(ctx, role).await? {
-            return Ok(Some(HandoffStep::MoveRole(role)));
-        }
-    }
-    Ok(None)
-}
+    let activation_height = config
+        .settlement
+        .as_ref()
+        .ok_or(Error::SettlementNotConfigured)?
+        .activation_height;
+    let first_sweep = ctx
+        .get_storage()
+        .get_first_settlement_sweep(&chain_tip.block_hash, activation_height)
+        .await?;
 
-/// The `update-protocol-contract-wrapper` call of
-/// `sbtc-bootstrap-signers` that moves a role to its settlement contract.
-#[derive(Clone, Debug, Hash, PartialEq, Eq)]
-pub struct UpdateProtocolContract {
-    /// The role to move.
-    pub role: ProtocolRole,
-    /// The contract that takes the role.
-    pub contract: PrincipalData,
-    /// The address that deployed the original sBTC contracts.
-    pub deployer: StacksAddress,
-}
-
-impl AsTxPayload for UpdateProtocolContract {
-    fn tx_payload(&self) -> TransactionPayload {
-        TransactionPayload::ContractCall(self.as_contract_call())
-    }
-    fn post_conditions(&self) -> StacksTxPostConditions {
-        AsContractCall::post_conditions(self)
-    }
-}
-
-impl AsContractCall for UpdateProtocolContract {
-    const CONTRACT_NAME: &'static str = "sbtc-bootstrap-signers";
-    const FUNCTION_NAME: &'static str = "update-protocol-contract-wrapper";
-
-    fn deployer_address(&self) -> &StacksAddress {
-        &self.deployer
-    }
-
-    fn as_contract_args(&self) -> Vec<ClarityValue> {
-        vec![
-            buff(vec![self.role.to_byte()]),
-            ClarityValue::Principal(self.contract.clone()),
-        ]
-    }
-
-    /// Move a role only when it is the next hand-off step: after
-    /// `set-signers-utxo`, deposit, withdrawal, then governance.
-    async fn validate<C>(&self, ctx: &C, req_ctx: &ReqContext) -> Result<(), Error>
-    where
-        C: Context + Send + Sync,
-    {
-        let config = &ctx.config().signer;
-        if !config.is_signer_key_rotation_active(req_ctx.chain_tip.block_height) {
-            return Err(Error::SignerKeyRotationInactive);
-        }
-        if self.deployer != config.deployer {
-            return Err(Error::UnexpectedSbtcDeployer(self.deployer.clone()));
-        }
-        if self.contract != role_contract(self.role, &config.settlement_deployer()) {
-            return Err(Error::UnexpectedRoleContract {
-                role: self.role,
-                contract: self.contract.clone(),
-            });
-        }
-        if next_handoff_step(ctx).await? != Some(HandoffStep::MoveRole(self.role)) {
-            return Err(Error::RoleMovedOutOfOrder(self.role));
-        }
-        Ok(())
-    }
+    Ok(first_sweep.map(|sweep| ActivateSettlement {
+        utxo: SettlementUtxo {
+            outpoint: OutPoint::new(sweep.prevout_txid.into(), sweep.prevout_output_index),
+            height: sweep.prevout_block_height,
+            amount: sweep.amount,
+        },
+        sweep_block_height: sweep.sweep_block_height,
+        sweep_block_hash: sweep.sweep_block_hash,
+        deployer: config.settlement_deployer(),
+    }))
 }
 
 /// The `settle` call of `sbtc-settlement` for a confirmed sweep.
-///
-/// The fields are private so that [`SettleCall::new`] can check that they
-/// make valid `settle` arguments.
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct SettleCall {
-    /// The proof that the sweep is in its block, with the block header.
-    proof: SettlementProof,
-    /// The height of the block.
-    height: BitcoinBlockHeight,
-    /// The sweep, serialized without witness data.
-    tx: Vec<u8>,
-    /// The Clarity consensus serialization of the sweep's settlement
-    /// data.
-    settlement: Vec<u8>,
+    /// The arguments of the call.
+    pub args: SettleArgs,
     /// The address that deployed `sbtc-settlement`.
-    deployer: StacksAddress,
-}
-
-impl SettleCall {
-    /// Create the call, checking that the merkle branch fits `settle` and
-    /// that `settlement` is a Clarity value.
-    pub fn new(
-        proof: SettlementProof,
-        height: BitcoinBlockHeight,
-        tx: Vec<u8>,
-        settlement: Vec<u8>,
-        deployer: StacksAddress,
-    ) -> Result<Self, Error> {
-        let txid = sweep_txid(&tx);
-        let length = proof.hashes.len();
-        if length > MAX_MERKLE_BRANCH_LENGTH {
-            return Err(Error::SettleMerkleBranchTooLong { txid, length });
-        }
-        ClarityValue::consensus_deserialize(&mut settlement.as_slice())
-            .map_err(|error| Error::InvalidSettlementData(error, txid))?;
-        Ok(Self {
-            proof,
-            height,
-            tx,
-            settlement,
-            deployer,
-        })
-    }
-
-    /// The sweep's txid.
-    pub fn txid(&self) -> bitcoin::Txid {
-        sweep_txid(&self.tx)
-    }
-
-    /// The proof that the sweep is in its block.
-    pub fn proof(&self) -> &SettlementProof {
-        &self.proof
-    }
-
-    /// The height of the block that confirmed the sweep.
-    pub fn height(&self) -> BitcoinBlockHeight {
-        self.height
-    }
-
-    /// The sweep, serialized without witness data.
-    pub fn tx(&self) -> &[u8] {
-        &self.tx
-    }
-
-    /// The Clarity consensus serialization of the settlement data.
-    pub fn settlement(&self) -> &[u8] {
-        &self.settlement
-    }
+    pub deployer: StacksAddress,
 }
 
 impl AsTxPayload for SettleCall {
@@ -592,56 +484,39 @@ impl AsContractCall for SettleCall {
         &self.deployer
     }
     fn as_contract_args(&self) -> Vec<ClarityValue> {
-        let hashes = self
-            .proof
-            .hashes
-            .iter()
-            .map(|hash| buff(hash.to_vec()))
-            .collect();
-        let hashes = ClarityValue::cons_list_unsanitized(hashes)
-            .expect("BUG! SettleCall::new bounds the merkle branch");
-        let proof = tuple(vec![
-            ("tx-index", ClarityValue::UInt(self.proof.tx_index.into())),
-            ("tx-count", ClarityValue::UInt(self.proof.tx_count.into())),
-            ("hashes", hashes),
-        ]);
-        let settlement = ClarityValue::consensus_deserialize(&mut self.settlement.as_slice())
-            .expect("BUG! SettleCall::new checks the settlement data");
-        vec![
-            buff(self.proof.header.to_vec()),
-            ClarityValue::UInt((*self.height).into()),
-            buff(self.tx.clone()),
-            proof,
-            settlement,
-        ]
+        self.args.to_clarity_values()
     }
-    /// Settle only the sweep that we would settle: the one that spends
-    /// the signers' UTXO stored in `sbtc-settlement`, confirmed on the
-    /// canonical chain, with settlement data reconstructed from its
-    /// transaction and checked against its OP_RETURN commitment.
+    /// Settle only a sweep that we would settle: one confirmed on the
+    /// canonical chain, with settlement data that matches its OP_RETURN
+    /// commitment. It must spend the signers' UTXO stored in
+    /// `sbtc-settlement`, or follow such a sweep, since the coordinator
+    /// proposes the calls for all of them in one tenure.
     async fn validate<C>(&self, ctx: &C, req_ctx: &ReqContext) -> Result<(), Error>
     where
         C: Context + Send + Sync,
     {
         let config = &ctx.config().signer;
-        if !config.is_signer_key_rotation_active(req_ctx.chain_tip.block_height) {
-            return Err(Error::SignerKeyRotationInactive);
+        if !config.is_settlement_activated(req_ctx.chain_tip.block_height) {
+            return Err(Error::SettlementNotActivated);
         }
         let state = ctx
             .state()
             .settlement_state()
             .ok_or(Error::SettlementNotInitialized)?;
-        let expected = next_settle_call(ctx, &req_ctx.chain_tip, &state.utxo).await?;
-        if expected.as_ref() != Some(self) {
-            return Err(Error::UnexpectedSettleCall(self.txid()));
+        let txid = self.args.txid();
+        let chain_tip = &req_ctx.chain_tip;
+        let mut unsettled = UnsettledSweep::first(ctx, chain_tip, &state.utxo).await?;
+        while let Some(sweep) = unsettled {
+            if Txid::from(sweep.tx_ref.txid) == txid {
+                if settle_call(ctx, &sweep).await?.as_ref() == Some(self) {
+                    return Ok(());
+                }
+                break;
+            }
+            unsettled = sweep.next(ctx, chain_tip).await?;
         }
-        Ok(())
+        Err(Error::UnexpectedSettleCall(txid))
     }
-}
-
-/// The txid of a transaction serialized without witness data.
-fn sweep_txid(tx: &[u8]) -> bitcoin::Txid {
-    bitcoin::Txid::from_raw_hash(sha256d::Hash::hash(tx))
 }
 
 /// The `reject` call of `sbtc-settlement` for an expired withdrawal
@@ -681,8 +556,8 @@ impl AsContractCall for RejectExpiredWithdrawal {
         C: Context + Send + Sync,
     {
         let config = &ctx.config().signer;
-        if !config.is_signer_key_rotation_active(req_ctx.chain_tip.block_height) {
-            return Err(Error::SignerKeyRotationInactive);
+        if !config.is_settlement_activated(req_ctx.chain_tip.block_height) {
+            return Err(Error::SettlementNotActivated);
         }
         if self.deployer != config.settlement_deployer() {
             return Err(Error::UnexpectedSettlementDeployer(self.deployer.clone()));
@@ -710,91 +585,176 @@ impl AsContractCall for RejectExpiredWithdrawal {
     }
 }
 
-/// Build the `settle` call for the canonical sweep spending the UTXO
-/// stored in `sbtc-settlement`.
+/// A confirmed sweep that `sbtc-settlement` has not settled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnsettledSweep {
+    /// The sweep and the block that confirmed it.
+    pub tx_ref: BitcoinTxRef,
+    /// The height of that block.
+    pub height: BitcoinBlockHeight,
+    /// The signers' UTXO that the sweep spends.
+    pub signers_input: OutPoint,
+}
+
+impl UnsettledSweep {
+    /// Find the canonical sweep spending the signers' UTXO stored in
+    /// `sbtc-settlement`, which is the first one to settle.
+    pub async fn first<C>(
+        ctx: &C,
+        chain_tip: &BitcoinBlockRef,
+        stored: &SettlementUtxo,
+    ) -> Result<Option<Self>, Error>
+    where
+        C: Context,
+    {
+        Self::spending(ctx, chain_tip, stored.outpoint, stored.height).await
+    }
+
+    /// Find the canonical sweep spending the signers' UTXO that this one
+    /// created, which settles after this one.
+    pub async fn next<C>(&self, ctx: &C, chain_tip: &BitcoinBlockRef) -> Result<Option<Self>, Error>
+    where
+        C: Context,
+    {
+        let outpoint = OutPoint::new(self.tx_ref.txid.into(), 0);
+        Self::spending(ctx, chain_tip, outpoint, self.height).await
+    }
+
+    /// Find the canonical sweep spending a signers' UTXO that confirmed at
+    /// `height`.
+    async fn spending<C>(
+        ctx: &C,
+        chain_tip: &BitcoinBlockRef,
+        signers_input: OutPoint,
+        height: BitcoinBlockHeight,
+    ) -> Result<Option<Self>, Error>
+    where
+        C: Context,
+    {
+        let db = ctx.get_storage();
+        let Some(tx_ref) = db
+            .get_canonical_sweep_spending(&chain_tip.block_hash, height, &signers_input)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(block) = db.get_bitcoin_block(&tx_ref.block_hash).await? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            tx_ref,
+            height: block.block_height,
+            signers_input,
+        }))
+    }
+}
+
+/// Build the `settle` call for a confirmed sweep.
 ///
-/// The sweep's OP_RETURN contains a commitment, not the full settlement
-/// data. Reconstruct the data from Bitcoin Core's transaction and the
-/// existing deposit requests, then check its hash against that commitment.
-pub async fn next_settle_call<C>(
-    ctx: &C,
-    chain_tip: &BitcoinBlockRef,
-    stored: &SettlementUtxo,
-) -> Result<Option<SettleCall>, Error>
+/// Everything but the deposit recipients comes from Bitcoin Core. See
+/// [`find_swept_deposit`] for those. The sweep's `OP_RETURN` commitment
+/// checks all of it.
+pub async fn settle_call<C>(ctx: &C, sweep: &UnsettledSweep) -> Result<Option<SettleCall>, Error>
 where
     C: Context + Send + Sync,
 {
-    let db = ctx.get_storage();
     let bitcoin = ctx.get_bitcoin_client();
     let deployer = ctx.config().signer.settlement_deployer();
-    let Some(sweep) = db
-        .get_canonical_sweep_spending(&chain_tip.block_hash, stored.height, &stored.outpoint)
-        .await?
-    else {
+    let block_hash = &sweep.tx_ref.block_hash;
+    let txid = Txid::from(sweep.tx_ref.txid);
+    let Some(tx_info) = bitcoin.get_tx_info(&txid, block_hash).await? else {
         return Ok(None);
     };
-    let Some(block) = db.get_bitcoin_block(&sweep.block_hash).await? else {
-        return Ok(None);
-    };
-    let txid = bitcoin::Txid::from(sweep.txid);
-    let Some(tx_info) = bitcoin.get_tx_info(&txid, &sweep.block_hash).await? else {
-        return Ok(None);
-    };
-    if tx_info.tx.compute_txid() != txid
-        || tx_info.tx.input.first().map(|input| input.previous_output) != Some(stored.outpoint)
-    {
+    let signers_input = tx_info.tx.input.first().map(|input| input.previous_output);
+    if tx_info.tx.compute_txid() != txid || signers_input != Some(sweep.signers_input) {
         return Err(Error::SbtcTxMalformed);
     }
+    let prevouts = tx_info
+        .vin
+        .iter()
+        .map(|vin| {
+            let prevout = vin.prevout.as_ref()?;
+            Some(TxOut {
+                value: prevout.value,
+                script_pubkey: prevout.script_pubkey.script.clone(),
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or(Error::SbtcTxMalformed)?;
 
-    let signer_script = tx_info
-        .prevout(0)
-        .ok_or(Error::SbtcTxMalformed)?
-        .script_pubkey
-        .clone();
-    let (_, withdrawal_outputs) = tx_info.to_outputs(&HashSet::from([signer_script]))?;
-    let op_return = tx_info.tx.output.get(1).ok_or(Error::SbtcTxMalformed)?;
-    let (_, commitment) =
-        parse_op_return(&op_return.script_pubkey).ok_or(Error::SbtcTxMalformed)?;
-
-    let mut deposits = Vec::new();
-    for input in tx_info.tx.input.iter().skip(1) {
+    let mut recipients = HashMap::new();
+    for (input, prevout) in tx_info.tx.input.iter().zip(&prevouts).skip(1) {
         let outpoint = input.previous_output;
-        let request = db
-            .get_deposit_request(&outpoint.txid.into(), outpoint.vout)
+        let deposit = find_swept_deposit(ctx, outpoint, prevout)
             .await?
             .ok_or(Error::MissingDepositRequest(outpoint))?;
-        deposits.push(SettledDeposit {
-            outpoint,
-            amount: request.amount,
-            recipient: request.recipient.into(),
-        });
-    }
-    let settlement = SettlementData {
-        deposits,
-        withdrawals: withdrawal_outputs
-            .into_iter()
-            .map(|output| output.request_id)
-            .collect(),
-    };
-    if settlement.commitment()? != commitment {
-        return Err(Error::SettlementCommitmentMismatch(txid));
+        recipients.insert(outpoint, deposit.recipient);
     }
 
-    let Some(merkle_block) = bitcoin.get_tx_out_proof(&txid, &sweep.block_hash).await? else {
+    let Some(merkle_block) = bitcoin.get_tx_out_proof(&txid, block_hash).await? else {
         return Ok(None);
     };
-    let proof = SettlementProof::from_merkle_block(&merkle_block, &txid)?;
-    let mut tx = tx_info.tx;
-    for input in tx.input.iter_mut() {
-        input.witness.clear();
+    let height = *sweep.height;
+    let args = SettleArgs::from_sweep(&tx_info.tx, &prevouts, &recipients, &merkle_block, height)?;
+    Ok(Some(SettleCall { args, deployer }))
+}
+
+/// What the signers need from a swept deposit's request to mint it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SweptDeposit {
+    /// The principal to mint to.
+    pub recipient: PrincipalData,
+    /// The deposit's amount, in sats.
+    pub amount: u64,
+    /// The most that the deposit pays of the sweep's fee, in sats.
+    pub max_fee: u64,
+}
+
+/// Find the request of a swept deposit, whose output is `tx_out`. Returns
+/// `None` if neither we nor Emily have it.
+///
+/// We only store deposit requests while their outputs are unspent, so we
+/// lack the ones we missed before the sweep confirmed. If too many signers
+/// lack one then its mint never gets enough signatures. For those we ask
+/// Emily for the request, and check it against the output that Bitcoin Core
+/// returned. The output commits to the deposit script, and the script to the
+/// recipient and the max fee, so this trusts neither Emily nor the
+/// coordinator.
+pub async fn find_swept_deposit<C>(
+    ctx: &C,
+    outpoint: OutPoint,
+    tx_out: &TxOut,
+) -> Result<Option<SweptDeposit>, Error>
+where
+    C: Context + Send + Sync,
+{
+    let txid = outpoint.txid.into();
+    let stored = ctx
+        .get_storage()
+        .get_deposit_request(&txid, outpoint.vout)
+        .await?;
+    if let Some(request) = stored {
+        return Ok(Some(SweptDeposit {
+            recipient: request.recipient.into(),
+            amount: request.amount,
+            max_fee: request.max_fee,
+        }));
     }
-    Ok(Some(SettleCall::new(
-        proof,
-        block.block_height,
-        bitcoin::consensus::serialize(&tx),
-        settlement.serialize()?,
-        deployer,
-    )?))
+
+    let request = ctx
+        .get_emily_client()
+        .get_deposit(&txid, outpoint.vout)
+        .await?;
+    let Some(request) = request else {
+        return Ok(None);
+    };
+    let is_mainnet = ctx.config().signer.network.is_mainnet();
+    let info = request.validate_tx_out(tx_out, is_mainnet)?;
+    Ok(Some(SweptDeposit {
+        recipient: info.recipient,
+        amount: info.amount,
+        max_fee: info.max_fee,
+    }))
 }
 
 /// The state of `sbtc-settlement` that the signers act on.
@@ -802,8 +762,8 @@ where
 pub struct SettlementState {
     /// The signers' UTXO that the next sweep spends.
     pub utxo: SettlementUtxo,
-    /// The contract's expiry height. It rejects withdrawal requests whose
-    /// deadline is before it.
+    /// The contract's expiry height, the locktime of the last sweep that it
+    /// settled. It rejects withdrawal requests whose deadline is before it.
     pub expiry_height: BitcoinBlockHeight,
 }
 
@@ -818,13 +778,14 @@ pub struct FirstScreenedRequest {
     pub bitcoin_height: BitcoinBlockHeight,
 }
 
-/// Read the state of `sbtc-settlement` into the signer state. It is `None`
-/// until `set-signers-utxo`.
+/// Read the state of `sbtc-settlement` into the signer state: whether the
+/// settlement contracts are deployed, and once they are, the contract's
+/// state, which is `None` until `activate`.
 pub async fn refresh_settlement_state<C>(ctx: &C) -> Result<(), Error>
 where
     C: Context + Send + Sync,
 {
-    if ctx.config().signer.signer_key_rotation.is_none() {
+    if !are_settlement_contracts_deployed(ctx).await? {
         return Ok(());
     }
     let deployer = ctx.config().signer.settlement_deployer();
@@ -832,10 +793,7 @@ where
     let state = match stacks.get_settlement_signers_utxo(&deployer).await? {
         None => None,
         Some(utxo) => {
-            let expiry_height = stacks
-                .get_settlement_expiry_height(&deployer)
-                .await?
-                .ok_or(Error::MissingSettlementExpiryHeight)?;
+            let expiry_height = stacks.get_settlement_expiry_height(&deployer).await?;
             Some(SettlementState { utxo, expiry_height })
         }
     };
@@ -856,25 +814,55 @@ where
     Ok(())
 }
 
+/// Return whether the settlement contracts are configured and deployed,
+/// remembering when they are.
+async fn are_settlement_contracts_deployed<C>(ctx: &C) -> Result<bool, Error>
+where
+    C: Context,
+{
+    let config = &ctx.config().signer;
+    if config.settlement.is_none() {
+        return Ok(false);
+    }
+    if ctx.state().settlement_contracts_deployed() {
+        return Ok(true);
+    }
+    let stacks = ctx.get_stacks_client();
+    let deployer = config.settlement_deployer();
+    for contract in SETTLEMENT_CONTRACTS {
+        if !contract.is_deployed(&stacks, &deployer).await? {
+            return Ok(false);
+        }
+    }
+    ctx.state().set_settlement_contracts_deployed();
+    Ok(true)
+}
+
+/// Return whether a sweep proposed on top of a chain tip at `height` is a
+/// settlement sweep: the activation height has passed and the settlement
+/// contracts are deployed.
+///
+/// `sbtc-settlement` need not be active yet. The signers activate it once
+/// the first settlement sweep confirms, and settle the sweep after that.
+pub fn makes_settlement_sweeps<C>(ctx: &C, height: BitcoinBlockHeight) -> bool
+where
+    C: Context,
+{
+    let state = ctx.state();
+    state.settlement_active()
+        || (state.settlement_contracts_deployed()
+            && ctx.config().signer.is_settlement_activated(height))
+}
+
 /// Build a Clarity buffer.
 fn buff(data: Vec<u8>) -> ClarityValue {
     ClarityValue::Sequence(SequenceData::Buffer(BuffData { data }))
 }
 
-/// Build a Clarity tuple from fields with fixed names and types.
-fn tuple(fields: Vec<(&'static str, ClarityValue)>) -> ClarityValue {
-    let fields = fields
-        .into_iter()
-        .map(|(name, value)| (ClarityName::from(name), value))
-        .collect();
-    let tuple = TupleData::from_data(fields).expect("BUG! the tuple's fields are well formed");
-    ClarityValue::Tuple(tuple)
-}
-
 /// Return whether `sbtc-settlement` would reject a request made at
 /// `request_height`: its deadline is before `expiry_height`, the expiry
-/// height of the contract. The deadline is the last height at which a
-/// package can be rooted and still pay the request.
+/// height of the contract. The deadline is the last height at which signers
+/// sign a sweep that pays the request.
 pub fn reject_is_due(
     request_height: BitcoinBlockHeight,
     expiry_height: BitcoinBlockHeight,
@@ -886,9 +874,9 @@ pub fn reject_is_due(
 mod tests {
     use super::*;
 
-    use clarity::vm::types::PrincipalData;
+    use test_case::test_case;
 
-    use crate::config::SignerKeyRotationConfig;
+    use crate::config::SettlementConfig;
     use crate::testing::context::BuildContext as _;
     use crate::testing::context::ConfigureMockedClients as _;
     use crate::testing::context::ConfigureSettings as _;
@@ -897,50 +885,6 @@ mod tests {
 
     fn address(literal: &str) -> StacksAddress {
         StacksAddress::from(PrincipalData::parse_standard_principal(literal).unwrap())
-    }
-
-    /// `SettleCall::new` rejects a merkle branch longer than `settle`
-    /// takes and settlement data that is not a Clarity value, naming the
-    /// sweep.
-    #[test]
-    fn settle_calls_check_their_arguments() {
-        let deployer = address("SN3R84XZYA63QS28932XQF3G1J8R9PC3W76P9CSQS");
-        let tx = vec![5; 60];
-        let txid = sweep_txid(&tx);
-        let settlement = ClarityValue::UInt(1).serialize_to_vec().unwrap();
-        let proof = |length: usize| SettlementProof {
-            header: [1; 80],
-            tx_index: 0,
-            tx_count: 1,
-            hashes: vec![[2; 32]; length],
-        };
-
-        let call = SettleCall::new(
-            proof(MAX_MERKLE_BRANCH_LENGTH),
-            1_u64.into(),
-            tx.clone(),
-            settlement.clone(),
-            deployer.clone(),
-        )
-        .unwrap();
-        assert_eq!(call.txid(), txid);
-        assert_eq!(call.as_contract_args().len(), 5);
-
-        let long = SettleCall::new(
-            proof(MAX_MERKLE_BRANCH_LENGTH + 1),
-            1_u64.into(),
-            tx.clone(),
-            settlement,
-            deployer.clone(),
-        );
-        assert!(matches!(
-            long,
-            Err(Error::SettleMerkleBranchTooLong { txid: id, length })
-                if id == txid && length == MAX_MERKLE_BRANCH_LENGTH + 1
-        ));
-
-        let garbage = SettleCall::new(proof(1), 1_u64.into(), tx, vec![0xff], deployer);
-        assert!(matches!(garbage, Err(Error::InvalidSettlementData(_, id)) if id == txid));
     }
 
     /// References to the original contracts name their deployer when the
@@ -976,13 +920,21 @@ mod tests {
     fn settlement_utxo_round_trips_through_clarity() {
         let utxo = SettlementUtxo {
             outpoint: OutPoint {
-                txid: bitcoin::Txid::from_byte_array([7; 32]),
+                txid: Txid::from_byte_array([7; 32]),
                 vout: 3,
             },
             height: 123_u64.into(),
             amount: 456_789,
         };
-        let value = ClarityValue::some(utxo.as_clarity_value()).unwrap();
+        let value = utxo.as_clarity_value();
+        // Deserializing with an expected type fails if a field does not
+        // match it.
+        let expected = TypeSignature::from(SIGNERS_UTXO_TYPE.clone());
+        let bytes = value.serialize_to_vec().unwrap();
+        let parsed = ClarityValue::try_deserialize_bytes(&bytes, &expected, false).unwrap();
+        assert_eq!(parsed, value);
+
+        let value = ClarityValue::some(value).unwrap();
         assert_eq!(
             SettlementUtxo::from_clarity_value(value).unwrap(),
             Some(utxo)
@@ -993,6 +945,45 @@ mod tests {
         );
     }
 
+    /// Sweeps are settlement sweeps from the activation height if the
+    /// settlement contracts are deployed, and always once
+    /// `sbtc-settlement` is active.
+    #[test_case(false, false, 100, false; "not deployed at the activation height")]
+    #[test_case(true, false, 99, false; "deployed before the activation height")]
+    #[test_case(true, false, 100, true; "deployed at the activation height")]
+    #[test_case(true, true, 100, true; "active")]
+    fn settlement_sweeps_start_at_the_activation_height(
+        is_deployed: bool,
+        is_active: bool,
+        height: u64,
+        expected: bool,
+    ) {
+        let ctx = TestContext::builder()
+            .with_in_memory_storage()
+            .with_mocked_clients()
+            .modify_settings(|settings| {
+                settings.signer.settlement = Some(SettlementConfig {
+                    activation_height: 100_u64.into(),
+                    deployer: None,
+                });
+            })
+            .build();
+        if is_deployed {
+            ctx.state().set_settlement_contracts_deployed();
+        }
+        if is_active {
+            let utxo = SettlementUtxo {
+                outpoint: OutPoint::null(),
+                height: 99_u64.into(),
+                amount: 1,
+            };
+            let expiry_height = 99_u64.into();
+            let state = SettlementState { utxo, expiry_height };
+            ctx.state().set_settlement_state(Some(state));
+        }
+        assert_eq!(makes_settlement_sweeps(&ctx, height.into()), expected);
+    }
+
     /// The first screened request is kept only once its Bitcoin height is
     /// below the withdrawal finality height, and then it stays.
     #[tokio::test]
@@ -1001,10 +992,9 @@ mod tests {
             .with_in_memory_storage()
             .with_mocked_clients()
             .modify_settings(|settings| {
-                settings.signer.signer_key_rotation = Some(SignerKeyRotationConfig {
-                    signer_key_seed: [1_u8; 32].into(),
+                settings.signer.settlement = Some(SettlementConfig {
                     activation_height: 100_u64.into(),
-                    settlement_deployer: None,
+                    deployer: None,
                 });
             })
             .build();
@@ -1024,6 +1014,7 @@ mod tests {
         .await;
 
         let state = ctx.state();
+        state.set_settlement_contracts_deployed();
         refresh_settlement_state(&ctx).await.unwrap();
         assert_eq!(state.first_screened_request_id(), None);
 

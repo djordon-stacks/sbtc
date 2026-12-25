@@ -22,7 +22,6 @@ pub mod proto;
 pub mod request_decider;
 pub mod rotation_readiness;
 pub mod signature;
-pub mod signer_utxo_keys;
 pub mod stacks;
 pub mod storage;
 #[cfg(any(test, feature = "testing"))]

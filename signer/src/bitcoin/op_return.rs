@@ -8,13 +8,14 @@ use bitcoin::Script;
 use bitcoin::Transaction;
 use bitcoin::opcodes::all::OP_RETURN;
 use bitcoin::script::Instruction;
+use sbtc::settlement::MAX_SETTLEMENT_WITHDRAWALS;
 use sbtc::settlement::SETTLEMENT_OP_RETURN_HEADER_SIZE;
 
 use crate::bitcoin::utxo::OP_RETURN_AVAILABLE_SIZE;
 
-/// The size of the package position, package count and settlement
-/// commitment at the start of a v3 sweep's `OP_RETURN` data, after the
-/// magic bytes and version byte and before the encoded withdrawal IDs.
+/// The size of the settlement commitment in a settlement sweep's
+/// `OP_RETURN` data, after the magic bytes and version byte and before the
+/// encoded withdrawal IDs.
 pub const SETTLEMENT_PREFIX_SIZE: usize = SETTLEMENT_OP_RETURN_HEADER_SIZE - 3;
 
 /// The version byte in a sweep transaction's `OP_RETURN` output.
@@ -46,10 +47,9 @@ enum Version {
     /// Withdrawal IDs are encoded with idpack and fees are split evenly
     /// across requests.
     V2 = 2,
-    /// The data is the sweep's package position and count, the SHA-256
-    /// commitment to its settlement data, and then the withdrawal IDs
-    /// encoded with idpack, and fees are split evenly across requests.
-    /// See [`sbtc::settlement`].
+    /// The data is the SHA-256 commitment to the sweep's settlement data
+    /// and then the withdrawal IDs encoded with idpack, and fees are split
+    /// evenly across requests. See [`sbtc::settlement`].
     V3 = 3,
 }
 
@@ -99,8 +99,8 @@ impl OpReturnVersion {
 
     /// Return the encoded withdrawal IDs in `payload`, the `OP_RETURN`
     /// data after the header, or `None` if this version does not encode
-    /// them or the payload is too short to hold the package and the
-    /// settlement commitment.
+    /// them or the payload is too short to hold the settlement
+    /// commitment.
     pub fn encoded_withdrawal_ids(self, payload: &[u8]) -> Option<&[u8]> {
         match self.0 {
             Version::V0 => None,
@@ -115,6 +115,15 @@ impl OpReturnVersion {
         match self.0 {
             Version::V3 => OP_RETURN_AVAILABLE_SIZE - SETTLEMENT_PREFIX_SIZE,
             Version::V0 | Version::V1 | Version::V2 => OP_RETURN_AVAILABLE_SIZE,
+        }
+    }
+
+    /// Return the most withdrawals that a sweep with this version can
+    /// pay, however few bytes their IDs take.
+    pub fn max_withdrawals(self) -> usize {
+        match self.0 {
+            Version::V3 => MAX_SETTLEMENT_WITHDRAWALS,
+            Version::V0 | Version::V1 | Version::V2 => usize::MAX,
         }
     }
 
@@ -194,11 +203,11 @@ mod tests {
         assert_eq!(payload, [42]);
     }
 
-    /// A v3 sweep's withdrawal IDs follow the package and the settlement
+    /// A settlement sweep's withdrawal IDs follow the settlement
     /// commitment, and have that much less room.
     #[test]
     fn v3_withdrawal_ids_follow_the_commitment() {
-        let mut data = vec![b'T', b'3', 3, 0, 1];
+        let mut data = vec![b'T', b'3', 3];
         data.extend_from_slice(&[9; 32]);
         data.extend_from_slice(&[1, 2, 3]);
         let script = ScriptBuf::new_op_return(
@@ -210,7 +219,7 @@ mod tests {
             version.encoded_withdrawal_ids(payload),
             Some([1, 2, 3].as_slice())
         );
-        assert_eq!(version.encoded_withdrawal_ids(&[9; 33]), None);
+        assert_eq!(version.encoded_withdrawal_ids(&[9; 31]), None);
         assert_eq!(
             version.withdrawal_id_capacity() + SETTLEMENT_PREFIX_SIZE,
             OpReturnVersion::V2.withdrawal_id_capacity()

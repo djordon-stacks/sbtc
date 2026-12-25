@@ -16,7 +16,6 @@
 
 use bitcoin::BlockHash;
 use bitcoin::OutPoint;
-use bitcoin::Transaction;
 use bitcoin::Txid;
 use bitcoincore_rpc_json::GetTxOutResult;
 
@@ -63,18 +62,9 @@ impl BitcoinInteract for ApiFallbackClient<BitcoinCoreClient> {
             .await
     }
 
-    async fn get_tx(
-        &self,
-        txid: &Txid,
-        block_hash: &BlockHash,
-    ) -> Result<Option<Transaction>, Error> {
-        self.exec(|client, _| BitcoinInteract::get_tx(client, txid, block_hash))
-            .await
-    }
-
     #[cfg(any(test, feature = "testing"))]
-    async fn get_tx_with_index(&self, txid: &Txid) -> Result<Option<GetTxResponse>, Error> {
-        self.exec(|client, _| BitcoinInteract::get_tx_with_index(client, txid))
+    async fn get_tx(&self, txid: &Txid) -> Result<Option<GetTxResponse>, Error> {
+        self.exec(|client, _| BitcoinInteract::get_tx(client, txid))
             .await
     }
 

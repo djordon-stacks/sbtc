@@ -1,14 +1,10 @@
 use crate::error::Error;
 use crate::storage::memory::MemoryStoreError;
 use crate::storage::memory::store::Store;
-use crate::storage::model::KeySetId;
 use crate::storage::{DbRead as _, DbWrite as _, Transactable as _, TransactionHandle as _};
 use crate::testing::blocks::{BitcoinChain, StacksChain};
 
 use assert_matches::assert_matches;
-use sbtc::signer_utxo_keys::BitcoinSignerKeySet;
-use secp256k1::SECP256K1;
-use secp256k1::SecretKey;
 use test_log::test;
 
 /// Check that the in-memory withdrawal-finality query requires a three-block
@@ -20,25 +16,6 @@ async fn withdrawal_finality_height_is_an_exclusive_canonical_bound() {
         &store,
     )
     .await;
-}
-
-#[tokio::test]
-async fn v3_key_set_uses_the_existing_signer_key_set_store() {
-    let store = Store::new_shared();
-    let keys = [1_u8, 2, 3].map(|byte| {
-        let secret = SecretKey::from_slice(&[byte; 32]).unwrap();
-        secret.x_only_public_key(SECP256K1).0
-    });
-    let key_set = BitcoinSignerKeySet::new(keys, 2).unwrap();
-    let id = KeySetId::from_signer_utxo_key_set(&key_set);
-    store.write_signer_utxo_key_set(&key_set).await.unwrap();
-    assert_eq!(
-        store.get_signer_utxo_key_set(&id).await.unwrap(),
-        Some(key_set.clone())
-    );
-    let stored = store.get_signer_key_set(&id).await.unwrap().unwrap();
-    assert_eq!(stored.public_keys.len(), 3);
-    assert_eq!(stored.bitcoin_signer_key_set().unwrap(), Some(key_set));
 }
 
 #[tokio::test]

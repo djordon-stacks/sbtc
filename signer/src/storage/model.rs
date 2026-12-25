@@ -17,7 +17,6 @@ use blockstack_lib::chainstate::nakamoto::NakamotoBlock;
 use clarity::vm::types::PrincipalData;
 use libp2p::{Multiaddr, PeerId};
 use sbtc::deposits::DepositSigningInfo;
-use sbtc::signer_utxo_keys::BitcoinSignerKeySet;
 use serde::{Deserialize, Serialize};
 use stacks_common::types::chainstate::BurnchainHeaderHash;
 use stacks_common::types::chainstate::StacksBlockId;
@@ -301,28 +300,17 @@ pub enum KeySetId {
     V1(PublicKeyXOnly),
     /// A v2 key set, identified by the hash of its threshold and keys.
     V2(sbtc::KeySetId),
-    /// A v3 key set, identified like a v2 set by the hash of its
-    /// threshold and keys.
-    V3([u8; 32]),
 }
 
 impl KeySetId {
     /// The first byte of a stored v2 identifier.
     pub const V2_TAG: u8 = 0xFF;
-    /// The first byte of a stored v3 identifier.
-    pub const V3_TAG: u8 = 0xFE;
-
-    /// Return the identifier of a v3 set.
-    pub fn from_signer_utxo_key_set(key_set: &BitcoinSignerKeySet) -> Self {
-        Self::V3(key_set.key_set().id().to_bytes())
-    }
 
     /// Return the signing scheme of the identified key set.
     pub fn version(&self) -> KeySetVersion {
         match self {
             Self::V1(_) => KeySetVersion::V1,
             Self::V2(_) => KeySetVersion::V2,
-            Self::V3(_) => KeySetVersion::V3,
         }
     }
 
@@ -331,7 +319,6 @@ impl KeySetId {
         match self {
             Self::V1(public_key) => public_key.serialize().to_vec(),
             Self::V2(id) => std::iter::once(Self::V2_TAG).chain(id.to_bytes()).collect(),
-            Self::V3(id) => std::iter::once(Self::V3_TAG).chain(*id).collect(),
         }
     }
 
@@ -341,10 +328,6 @@ impl KeySetId {
             [Self::V2_TAG, id @ ..] if id.len() == 32 => {
                 let id: [u8; 32] = id.try_into().map_err(|_| Error::TypeConversion)?;
                 Ok(Self::V2(id.into()))
-            }
-            [Self::V3_TAG, id @ ..] if id.len() == 32 => {
-                let id: [u8; 32] = id.try_into().map_err(|_| Error::TypeConversion)?;
-                Ok(Self::V3(id))
             }
             _ => PublicKeyXOnly::from_slice(bytes).map(Self::V1),
         }
@@ -493,9 +476,6 @@ pub enum KeySetVersion {
     V1,
     /// Independent BIP340 `multi_a` signing.
     V2,
-    /// Independent BIP340 `multi_a` signing with signer UTXO keys that are
-    /// hidden until spent.
-    V3,
 }
 
 impl std::fmt::Display for KeySetVersion {
@@ -503,7 +483,6 @@ impl std::fmt::Display for KeySetVersion {
         match self {
             Self::V1 => f.write_str("v1"),
             Self::V2 => f.write_str("v2"),
-            Self::V3 => f.write_str("v3"),
         }
     }
 }
@@ -518,10 +497,6 @@ impl KeySetVersion {
         match self {
             Self::V1 => PublicKeyXOnly::from(signer_public_key),
             Self::V2 => sbtc::derive_signing_public_key((*signer_public_key).into()).into(),
-            // A v3 key set stores its Bitcoin keys, but they do not
-            // derive from the network identity. Callers must not use
-            // this placeholder to infer v3 signing eligibility.
-            Self::V3 => PublicKeyXOnly::from(signer_public_key),
         }
     }
 }
@@ -556,31 +531,10 @@ pub struct SignerKeySet {
     /// The key that represents each signer in this set. For a v1 signer
     /// set, this is the x-only public key associated with the signer. For
     /// v2 signer sets, this is the derived public key from the signer's
-    /// identity key. For v3, these are the x-only keys in the UTXO's
-    /// `multi_a` signing leaf. See [`KeySetVersion::member_key`].
+    /// identity key. see [`KeySetVersion::member_key`].
     pub public_keys: BTreeSet<PublicKeyXOnly>,
     /// Number of signatures required.
     pub signatures_required: u16,
-}
-
-impl SignerKeySet {
-    /// Reconstruct a v3 Bitcoin key set from its stored keys and threshold.
-    /// Check the scriptPubKey and identifier against the stored row.
-    pub fn bitcoin_signer_key_set(&self) -> Result<Option<BitcoinSignerKeySet>, Error> {
-        if self.version != KeySetVersion::V3 {
-            return Ok(None);
-        }
-        let key_set = BitcoinSignerKeySet::new(
-            self.public_keys.iter().copied().map(Into::into),
-            self.signatures_required,
-        )?;
-        if self.key_set_id != KeySetId::from_signer_utxo_key_set(&key_set)
-            || self.script_pubkey != ScriptPubKey::from(key_set.script_pubkey())
-        {
-            return Err(Error::TypeConversion);
-        }
-        Ok(Some(key_set))
-    }
 }
 
 impl From<sbtc::SignerKeySet> for SignerKeySet {
@@ -728,6 +682,25 @@ pub struct BitcoinTxRef {
     pub txid: BitcoinTxId,
     /// The block in which the transaction exists.
     pub block_hash: BitcoinBlockHash,
+}
+
+/// The first confirmed settlement sweep and the signers' UTXO it spent.
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, sqlx::FromRow)]
+pub struct FirstSettlementSweep {
+    /// The transaction that created the UTXO.
+    pub prevout_txid: BitcoinTxId,
+    /// The index of the UTXO in that transaction.
+    #[sqlx(try_from = "i32")]
+    pub prevout_output_index: u32,
+    /// The amount of the UTXO, in sats.
+    #[sqlx(try_from = "i64")]
+    pub amount: u64,
+    /// The height of the block that confirmed the UTXO.
+    pub prevout_block_height: BitcoinBlockHeight,
+    /// The height of the block that confirmed the sweep.
+    pub sweep_block_height: BitcoinBlockHeight,
+    /// The hash of the block that confirmed the sweep.
+    pub sweep_block_hash: BitcoinBlockHash,
 }
 
 /// A deposit request with a response bitcoin transaction that has been
@@ -2205,35 +2178,6 @@ mod tests {
     use crate::testing::get_rng;
 
     use super::*;
-    use secp256k1::SECP256K1;
-    use secp256k1::SecretKey;
-
-    #[test]
-    fn v3_signer_key_set_is_reconstructed_from_the_existing_row() {
-        let keys = [1_u8, 2, 3].map(|byte| {
-            let secret = SecretKey::from_slice(&[byte; 32]).unwrap();
-            secret.x_only_public_key(SECP256K1).0
-        });
-        let key_set = BitcoinSignerKeySet::new(keys, 2).unwrap();
-        let row = SignerKeySet {
-            key_set_id: KeySetId::from_signer_utxo_key_set(&key_set),
-            version: KeySetVersion::V3,
-            script_pubkey: key_set.script_pubkey().into(),
-            public_keys: key_set
-                .public_keys()
-                .iter()
-                .map(PublicKeyXOnly::from)
-                .collect(),
-            signatures_required: key_set.signatures_required(),
-        };
-        assert_eq!(row.bitcoin_signer_key_set().unwrap(), Some(key_set));
-        let mut wrong_script = row;
-        wrong_script.script_pubkey = bitcoin::ScriptBuf::new().into();
-        assert!(matches!(
-            wrong_script.bitcoin_signer_key_set(),
-            Err(Error::TypeConversion)
-        ));
-    }
 
     #[test]
     fn conversion_bitcoin_header_hashes() {

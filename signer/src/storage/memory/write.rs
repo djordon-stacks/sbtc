@@ -1,5 +1,4 @@
 use libp2p::PeerId;
-use sbtc::signer_utxo_keys::BitcoinSignerKeySet;
 
 use crate::{
     error::Error,
@@ -17,28 +16,6 @@ use crate::{
 use super::{SharedStore, store::InMemoryTransaction};
 
 impl DbWrite for SharedStore {
-    async fn write_signer_utxo_key_set(&self, key_set: &BitcoinSignerKeySet) -> Result<(), Error> {
-        let key_set_id = model::KeySetId::from_signer_utxo_key_set(key_set);
-        let mut store = self.lock().await;
-        store.version += 1;
-        let row = model::SignerKeySet {
-            key_set_id,
-            version: model::KeySetVersion::V3,
-            script_pubkey: key_set.script_pubkey().into(),
-            public_keys: key_set
-                .public_keys()
-                .iter()
-                .map(PublicKeyXOnly::from)
-                .collect(),
-            signatures_required: key_set.signatures_required(),
-        };
-        store
-            .signer_key_sets
-            .entry(key_set_id)
-            .or_insert_with(|| (time::OffsetDateTime::now_utc(), row));
-        Ok(())
-    }
-
     async fn write_signer_key_set(&self, key_set: &model::SignerKeySet) -> Result<(), Error> {
         let mut store = self.lock().await;
         store.version += 1;
@@ -472,10 +449,6 @@ impl DbWrite for SharedStore {
 }
 
 impl DbWrite for InMemoryTransaction {
-    async fn write_signer_utxo_key_set(&self, key_set: &BitcoinSignerKeySet) -> Result<(), Error> {
-        self.store.write_signer_utxo_key_set(key_set).await
-    }
-
     async fn write_signer_key_set(&self, key_set: &model::SignerKeySet) -> Result<(), Error> {
         self.store.write_signer_key_set(key_set).await
     }

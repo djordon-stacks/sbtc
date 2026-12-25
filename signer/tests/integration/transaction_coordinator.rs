@@ -4139,7 +4139,7 @@ async fn test_get_btc_state_with_no_available_sweep_transactions() {
 
     // Grab the BTC state.
     let btc_state = coord
-        .get_btc_state(&chain_tip, &signer_set.output_key_set().unwrap())
+        .get_btc_state(&chain_tip, &signer_set.output_key_set())
         .await
         .unwrap();
 
@@ -4165,10 +4165,7 @@ async fn test_get_btc_state_with_no_available_sweep_transactions() {
         ..chain_tip
     };
     let btc_state = coord
-        .get_btc_state(
-            &chain_tip_at_activation,
-            &signer_set.output_key_set().unwrap(),
-        )
+        .get_btc_state(&chain_tip_at_activation, &signer_set.output_key_set())
         .await
         .unwrap();
 
@@ -4178,10 +4175,7 @@ async fn test_get_btc_state_with_no_available_sweep_transactions() {
     // Let's grab the state one last time, where this time we expect fees
     // from "bitcoin-core" that are too low.
     let btc_state = coord
-        .get_btc_state(
-            &chain_tip_at_activation,
-            &signer_set.output_key_set().unwrap(),
-        )
+        .get_btc_state(&chain_tip_at_activation, &signer_set.output_key_set())
         .await
         .unwrap();
 
@@ -4253,7 +4247,7 @@ mod serial {
         let outpoint = faucet.send_to(10_000, &addr.address);
         let signer_utxo_block_hash = faucet.generate_block();
 
-        let signer_utxo_tx = client.get_tx_with_index(&outpoint.txid).unwrap().unwrap();
+        let signer_utxo_tx = client.get_tx(&outpoint.txid).unwrap().unwrap();
         let signer_utxo_txid = signer_utxo_tx.tx.compute_txid();
 
         let utxo_input = model::TxPrevout {
@@ -4327,7 +4321,7 @@ mod serial {
 
         // Grab the BTC state.
         let btc_state = coord
-            .get_btc_state(&chain_tip, &signer_set.output_key_set().unwrap())
+            .get_btc_state(&chain_tip, &signer_set.output_key_set())
             .await
             .unwrap();
 
@@ -4368,7 +4362,7 @@ mod serial {
 
         // Grab the BTC state.
         let btc_state = coord
-            .get_btc_state(&chain_tip, &signer_set.output_key_set().unwrap())
+            .get_btc_state(&chain_tip, &signer_set.output_key_set())
             .await
             .unwrap();
 
@@ -4827,10 +4821,7 @@ async fn test_conservative_initial_sbtc_limits() {
     let txids = ctx.bitcoin_client.inner_client().get_raw_mempool().unwrap();
 
     assert_eq!(txids.len(), 1);
-    let tx_info = bitcoin_client
-        .get_tx_with_index(&txids[0])
-        .unwrap()
-        .unwrap();
+    let tx_info = bitcoin_client.get_tx(&txids[0]).unwrap().unwrap();
 
     assert_eq!(
         tx_info.tx.input[1].previous_output,
@@ -6757,7 +6748,7 @@ async fn reuse_nonce_attack() {
     let sweep_tx = txids
         .iter()
         .filter_map(|txid| {
-            let tx = ctx.bitcoin_client.get_tx_with_index(txid).unwrap().unwrap();
+            let tx = ctx.bitcoin_client.get_tx(txid).unwrap().unwrap();
             // Stacks commitment txs first output is a op return
             if tx.tx.output[0].value == Amount::ZERO {
                 None

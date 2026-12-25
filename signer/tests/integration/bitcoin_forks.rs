@@ -84,14 +84,14 @@ mod serial {
         let txid = &tx.compute_txid();
 
         // The tx should be in mempool
-        let tx = bitcoin.get_tx_with_index(txid).await.unwrap().unwrap();
+        let tx = bitcoin.get_tx(txid).await.unwrap().unwrap();
         assert!(tx.confirmations.is_none());
         assert!(tx.block_hash.is_none());
 
         let block_1a = faucet.generate_block();
 
         // And now it should be confirmed
-        let tx = bitcoin.get_tx_with_index(txid).await.unwrap().unwrap();
+        let tx = bitcoin.get_tx(txid).await.unwrap().unwrap();
         assert_eq!(tx.confirmations, Some(1));
         assert!(tx.block_hash.is_some());
 
@@ -101,7 +101,7 @@ mod serial {
         // As it's invalidated, the tx is back to mempool; we don't get
         // confirmations since the tx, while existing in another (forked) block, is
         // also a valid tx in the mempool.
-        let tx = bitcoin.get_tx_with_index(txid).await.unwrap().unwrap();
+        let tx = bitcoin.get_tx(txid).await.unwrap().unwrap();
         assert!(tx.confirmations.is_none());
         assert!(tx.block_hash.is_none());
 
@@ -121,7 +121,7 @@ mod serial {
         // Even after the forked block is no longer the chain tip, as the tx is
         // valid in the mempool we get no confirmations nor mention of the forked
         // block hash.
-        let tx = bitcoin.get_tx_with_index(txid).await.unwrap().unwrap();
+        let tx = bitcoin.get_tx(txid).await.unwrap().unwrap();
         assert!(tx.confirmations.is_none());
         assert!(tx.block_hash.is_none());
 
@@ -153,15 +153,11 @@ mod serial {
         let invalidating_txid = &tx.compute_txid();
 
         // The invalidating tx isn't confirmed yet
-        let invalidating_tx = bitcoin
-            .get_tx_with_index(invalidating_txid)
-            .await
-            .unwrap()
-            .unwrap();
+        let invalidating_tx = bitcoin.get_tx(invalidating_txid).await.unwrap().unwrap();
         assert!(invalidating_tx.confirmations.is_none());
 
         // And the original one also is back to unconfirmed
-        let tx = bitcoin.get_tx_with_index(txid).await.unwrap().unwrap();
+        let tx = bitcoin.get_tx(txid).await.unwrap().unwrap();
         assert_eq!(tx.confirmations, Some(0));
         assert!(tx.block_hash.is_some());
 
@@ -169,15 +165,11 @@ mod serial {
         assert_ne!(block_1a, block_1b);
 
         // The invalidating tx should be confirmed now
-        let invalidating_tx = bitcoin
-            .get_tx_with_index(invalidating_txid)
-            .await
-            .unwrap()
-            .unwrap();
+        let invalidating_tx = bitcoin.get_tx(invalidating_txid).await.unwrap().unwrap();
         assert_eq!(invalidating_tx.confirmations, Some(1));
 
         // And the original tx is still unconfirmed
-        let tx = bitcoin.get_tx_with_index(txid).await.unwrap().unwrap();
+        let tx = bitcoin.get_tx(txid).await.unwrap().unwrap();
         assert_eq!(tx.confirmations, Some(0));
         assert!(tx.block_hash.is_some());
 
@@ -185,15 +177,11 @@ mod serial {
         faucet.generate_block();
 
         // The invalidating tx is still very much confirmed
-        let invalidating_tx = bitcoin
-            .get_tx_with_index(invalidating_txid)
-            .await
-            .unwrap()
-            .unwrap();
+        let invalidating_tx = bitcoin.get_tx(invalidating_txid).await.unwrap().unwrap();
         assert_eq!(invalidating_tx.confirmations, Some(2));
 
         // And the original tx is still unconfirmed
-        let tx = bitcoin.get_tx_with_index(txid).await.unwrap().unwrap();
+        let tx = bitcoin.get_tx(txid).await.unwrap().unwrap();
         assert_eq!(tx.confirmations, Some(0));
         assert!(tx.block_hash.is_some());
     }
@@ -220,20 +208,20 @@ mod serial {
         let txid = &faucet.send_to(10_000, &faucet.address).txid;
 
         // The tx should be in mempool
-        let tx = bitcoin.get_tx_with_index(txid).await.unwrap().unwrap();
+        let tx = bitcoin.get_tx(txid).await.unwrap().unwrap();
         assert!(tx.confirmations.is_none());
         assert!(tx.block_hash.is_none());
 
         let block_1a = faucet.generate_block();
 
         // And now it should be confirmed
-        let tx = bitcoin.get_tx_with_index(txid).await.unwrap().unwrap();
+        let tx = bitcoin.get_tx(txid).await.unwrap().unwrap();
         assert_eq!(tx.confirmations, Some(1));
         assert_eq!(tx.block_hash, Some(block_1a));
 
         faucet.generate_block();
 
-        let tx = bitcoin.get_tx_with_index(txid).await.unwrap().unwrap();
+        let tx = bitcoin.get_tx(txid).await.unwrap().unwrap();
         assert_eq!(tx.confirmations, Some(2));
         assert_eq!(tx.block_hash, Some(block_1a));
 
@@ -243,7 +231,7 @@ mod serial {
         // As it's invalidated, the tx is back to mempool; we don't get
         // confirmations since the tx, while existing in another (forked) block, is
         // also a valid tx in the mempool.
-        let tx = bitcoin.get_tx_with_index(txid).await.unwrap().unwrap();
+        let tx = bitcoin.get_tx(txid).await.unwrap().unwrap();
         assert!(tx.confirmations.is_none());
         assert!(tx.block_hash.is_none());
 
@@ -263,7 +251,7 @@ mod serial {
         // Even after the forked block is no longer the chain tip, as the tx is
         // valid in the mempool we get no confirmations nor mention of the forked
         // block hash.
-        let tx = bitcoin.get_tx_with_index(txid).await.unwrap().unwrap();
+        let tx = bitcoin.get_tx(txid).await.unwrap().unwrap();
         assert!(tx.confirmations.is_none());
         assert!(tx.block_hash.is_none());
 
@@ -272,13 +260,13 @@ mod serial {
 
         // Now, which block are we getting? The second one (the "tallest" one), even
         // if the other had 2 confirmations, which is nice.
-        let tx = bitcoin.get_tx_with_index(txid).await.unwrap().unwrap();
+        let tx = bitcoin.get_tx(txid).await.unwrap().unwrap();
         assert_eq!(tx.confirmations, Some(1));
         assert_eq!(tx.block_hash, Some(block_1b));
 
         faucet.generate_block();
 
-        let tx = bitcoin.get_tx_with_index(txid).await.unwrap().unwrap();
+        let tx = bitcoin.get_tx(txid).await.unwrap().unwrap();
         assert_eq!(tx.confirmations, Some(2));
         assert_eq!(tx.block_hash, Some(block_1b));
     }

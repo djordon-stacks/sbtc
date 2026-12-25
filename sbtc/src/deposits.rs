@@ -9,6 +9,7 @@ use bitcoin::OutPoint;
 use bitcoin::Script;
 use bitcoin::ScriptBuf;
 use bitcoin::Transaction;
+use bitcoin::TxOut;
 use bitcoin::XOnlyPublicKey;
 use bitcoin::hashes::Hash as _;
 use bitcoin::hashes::sha256;
@@ -257,6 +258,17 @@ impl CreateDepositRequest {
         let tx_out = tx
             .tx_out(self.outpoint.vout as usize)
             .map_err(|err| Error::OutpointIndex(err, self.outpoint))?;
+        self.validate_tx_out(tx_out, is_mainnet)
+    }
+
+    /// Validate this deposit request against `tx_out`, the output at the
+    /// request's outpoint.
+    ///
+    /// This makes the checks of [`CreateDepositRequest::validate_tx`] that
+    /// do not need the deposit transaction. It is up to the caller to get
+    /// the right output, for example from the data that Bitcoin Core
+    /// returns about the inputs of the transaction that spends it.
+    pub fn validate_tx_out(&self, tx_out: &TxOut, is_mainnet: bool) -> Result<DepositInfo, Error> {
         // Validate that the deposit and reclaim scripts in the request
         // match the expected formats for deposit transactions.
         let deposit = self.parse_deposit_script()?;

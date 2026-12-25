@@ -36,7 +36,6 @@ use clarity::vm::types::{BuffData, ListData, SequenceData};
 use reqwest::StatusCode;
 use reqwest::header::CONTENT_LENGTH;
 use reqwest::header::CONTENT_TYPE;
-use sbtc::signer_utxo_keys::KeyEpoch;
 use serde::{Deserialize, Deserializer};
 use url::Url;
 
@@ -60,7 +59,6 @@ use crate::storage::model::StacksBlockHeight;
 use crate::storage::model::StacksTxId;
 use crate::storage::model::ToLittleEndianOrder as _;
 use crate::util::ApiFallbackClient;
-use sbtc::settlement::ProtocolRole;
 
 use super::contracts::AsTxPayload;
 use super::contracts::SmartContract;
@@ -308,9 +306,6 @@ pub trait StacksInteract: Send + Sync {
     /// [`Error::MissingNakamotoStartHeight`] error is returned.
     fn get_epoch_status(&self) -> impl Future<Output = Result<StacksEpochStatus, Error>> + Send;
 
-    /// Read the PoX cycle schedule used for signer key epochs.
-    fn get_pox_info(&self) -> impl Future<Output = Result<PoxResponse, Error>> + Send;
-
     /// Get information about the current node.
     fn get_node_info(&self) -> impl Future<Output = Result<GetNodeInfoResponse, Error>> + Send;
 
@@ -334,21 +329,21 @@ pub trait StacksInteract: Send + Sync {
     ) -> impl Future<Output = Result<Amount, Error>> + Send;
 
     /// Get the signers' UTXO stored in the `sbtc-settlement` contract
-    /// deployed by `deployer`, `None` before `set-signers-utxo` or before
-    /// the contract is deployed.
+    /// deployed by `deployer`, `None` before `activate` or before the
+    /// contract is deployed.
     fn get_settlement_signers_utxo(
         &self,
         deployer: &StacksAddress,
     ) -> impl Future<Output = Result<Option<SettlementUtxo>, Error>> + Send;
 
     /// Get the expiry height of the `sbtc-settlement` contract deployed by
-    /// `deployer`: a withdrawal request whose deadline is before it can be
-    /// rejected. `None` before `set-signers-utxo` or before the contract is
-    /// deployed.
+    /// `deployer`, which must be deployed: a withdrawal request whose
+    /// deadline is before it can be rejected. It is zero before the
+    /// contract settles its first sweep.
     fn get_settlement_expiry_height(
         &self,
         deployer: &StacksAddress,
-    ) -> impl Future<Output = Result<Option<BitcoinBlockHeight>, Error>> + Send;
+    ) -> impl Future<Output = Result<BitcoinBlockHeight, Error>> + Send;
 
     /// Get the first withdrawal request that the blocklist of the
     /// `sbtc-settlement-withdrawal` contract deployed by `deployer`
@@ -357,19 +352,6 @@ pub trait StacksInteract: Send + Sync {
         &self,
         deployer: &StacksAddress,
     ) -> impl Future<Output = Result<Option<FirstScreenedRequest>, Error>> + Send;
-
-    /// Get the number of successful signer key rotations in sbtc-settlement.
-    fn get_key_set_count(
-        &self,
-        deployer: &StacksAddress,
-    ) -> impl Future<Output = Result<u64, Error>> + Send;
-
-    /// Get the contract that holds `role` in the `sbtc-registry`.
-    fn get_active_protocol(
-        &self,
-        deployer: &StacksAddress,
-        role: ProtocolRole,
-    ) -> impl Future<Output = Result<Option<PrincipalData>, Error>> + Send;
 }
 
 /// A slimmed down [`NakamotoBlockHeader`].
@@ -675,10 +657,6 @@ struct PoxEpoch {
 /// which we currently use.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct PoxResponse {
-    /// The first Bitcoin height in the PoX cycle schedule, when reported.
-    first_burnchain_block_height: Option<BitcoinBlockHeight>,
-    /// The number of Bitcoin blocks in a PoX cycle, when reported.
-    reward_cycle_length: Option<u64>,
     /// The current Bitcoin block height, as known by the Stacks node based on
     /// its current Stacks tenure. Note that if the Stacks node is behind, this
     /// may be lower than the actual current Bitcoin block height.
@@ -686,18 +664,6 @@ pub struct PoxResponse {
     /// The list of all known epochs, including their start heights. Used
     /// primarily to determine the start height of Stacks epoch 3.0 (Nakamoto).
     epochs: Vec<PoxEpoch>,
-}
-
-impl PoxResponse {
-    /// Return the PoX midpoint key epoch at the given canonical Bitcoin tip.
-    ///
-    /// The Stacks node's reported tip is deliberately ignored: it can lag
-    /// the Bitcoin tip on which signers are making their decision.
-    pub fn key_epoch_at_tip(&self, bitcoin_tip_height: BitcoinBlockHeight) -> Option<KeyEpoch> {
-        let first_height = self.first_burnchain_block_height?;
-        let cycle_length = self.reward_cycle_length?;
-        KeyEpoch::at_tip(*first_height, cycle_length, *bitcoin_tip_height)
-    }
 }
 
 /// Information regarding whether or not we are in pre- or post-Nakamoto era.
@@ -1660,10 +1626,6 @@ impl StacksInteract for StacksClient {
         }
     }
 
-    async fn get_pox_info(&self) -> Result<PoxResponse, Error> {
-        StacksClient::get_pox_info(self).await
-    }
-
     async fn get_epoch_status(&self) -> Result<StacksEpochStatus, Error> {
         self.get_pox_info().await?.try_into()
     }
@@ -1715,8 +1677,8 @@ impl StacksInteract for StacksClient {
     async fn get_settlement_expiry_height(
         &self,
         deployer: &StacksAddress,
-    ) -> Result<Option<BitcoinBlockHeight>, Error> {
-        let result = self
+    ) -> Result<BitcoinBlockHeight, Error> {
+        let value = self
             .call_read(
                 deployer,
                 SmartContract::SbtcSettlement,
@@ -1724,24 +1686,11 @@ impl StacksInteract for StacksClient {
                 deployer,
                 &[],
             )
-            .await;
-        let value = match result {
-            Ok(value) => value,
-            // The contract is not deployed yet.
-            Err(Error::StacksNodeResponse(error))
-                if error.status() == Some(reqwest::StatusCode::NOT_FOUND) =>
-            {
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
-        };
+            .await?;
         let invalid = || Error::InvalidSettlementExpiryHeight(Box::new(value.clone()));
-        let Some(height) = value.clone().expect_optional().map_err(|_| invalid())? else {
-            return Ok(None);
-        };
-        let height = height.expect_u128().map_err(|_| invalid())?;
+        let height = value.clone().expect_u128().map_err(|_| invalid())?;
         let height = u64::try_from(height).map_err(|_| invalid())?;
-        Ok(Some(height.into()))
+        Ok(height.into())
     }
 
     async fn get_first_screened_request(
@@ -1781,46 +1730,6 @@ impl StacksInteract for StacksClient {
             request_id: field("request-id")?,
             bitcoin_height: field("bitcoin-height")?.into(),
         }))
-    }
-
-    async fn get_key_set_count(&self, deployer: &StacksAddress) -> Result<u64, Error> {
-        let value = self
-            .call_read(
-                deployer,
-                SmartContract::SbtcSettlement,
-                ClarityName("get-key-set-count"),
-                deployer,
-                &[],
-            )
-            .await?;
-        let count = value
-            .expect_u128()
-            .map_err(|_| Error::InvalidStacksResponse("invalid key-set count"))?;
-        u64::try_from(count).map_err(|_| Error::InvalidStacksResponse("key-set count exceeds u64"))
-    }
-
-    async fn get_active_protocol(
-        &self,
-        deployer: &StacksAddress,
-        role: ProtocolRole,
-    ) -> Result<Option<PrincipalData>, Error> {
-        let role_byte = Value::Sequence(SequenceData::Buffer(BuffData {
-            data: vec![role.to_byte()],
-        }));
-        let result = self
-            .call_read(
-                deployer,
-                SmartContract::SbtcRegistry,
-                ClarityName("get-active-protocol"),
-                deployer,
-                &[role_byte],
-            )
-            .await?;
-        let invalid = || Error::InvalidActiveProtocolResponse(role, Box::new(result.clone()));
-        match result.clone().expect_optional().map_err(|_| invalid())? {
-            Some(value) => value.expect_principal().map(Some).map_err(|_| invalid()),
-            None => Ok(None),
-        }
     }
 
     async fn get_sbtc_total_supply(&self, deployer: &StacksAddress) -> Result<Amount, Error> {
@@ -1953,11 +1862,6 @@ impl StacksInteract for ApiFallbackClient<StacksClient> {
             .await
     }
 
-    async fn get_pox_info(&self) -> Result<PoxResponse, Error> {
-        self.exec(|client, _| StacksClient::get_pox_info(client))
-            .await
-    }
-
     async fn get_epoch_status(&self) -> Result<StacksEpochStatus, Error> {
         self.exec(|client, _| client.get_epoch_status()).await
     }
@@ -1998,7 +1902,7 @@ impl StacksInteract for ApiFallbackClient<StacksClient> {
     async fn get_settlement_expiry_height(
         &self,
         deployer: &StacksAddress,
-    ) -> Result<Option<BitcoinBlockHeight>, Error> {
+    ) -> Result<BitcoinBlockHeight, Error> {
         self.exec(|client, _| client.get_settlement_expiry_height(deployer))
             .await
     }
@@ -2008,20 +1912,6 @@ impl StacksInteract for ApiFallbackClient<StacksClient> {
         deployer: &StacksAddress,
     ) -> Result<Option<FirstScreenedRequest>, Error> {
         self.exec(|client, _| client.get_first_screened_request(deployer))
-            .await
-    }
-
-    async fn get_key_set_count(&self, deployer: &StacksAddress) -> Result<u64, Error> {
-        self.exec(|client, _| client.get_key_set_count(deployer))
-            .await
-    }
-
-    async fn get_active_protocol(
-        &self,
-        deployer: &StacksAddress,
-        role: ProtocolRole,
-    ) -> Result<Option<PrincipalData>, Error> {
-        self.exec(|client, _| client.get_active_protocol(deployer, role))
             .await
     }
 }
@@ -2727,11 +2617,6 @@ mod tests {
         let expected: PoxResponse = serde_json::from_str(raw_json_response).unwrap();
 
         assert_eq!(resp, expected);
-        assert_eq!(
-            resp.key_epoch_at_tip(BitcoinBlockHeight::from(1_880_u64))
-                .map(KeyEpoch::height),
-            Some(1_870)
-        );
         mock.assert();
     }
 

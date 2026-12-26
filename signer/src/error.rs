@@ -688,27 +688,29 @@ pub enum Error {
     #[error("sbtc-settlement is not initialized")]
     SettlementNotInitialized,
 
-    /// An `activate` call names another signers' UTXO, or another block
-    /// for the first settlement sweep, than this signer would.
+    /// An `activate` call names another UTXO, amount, block or deployer than
+    /// this signer has for the last settlement sweep up to that height.
     #[error("unexpected activate call {proposed:?}, expected {expected:?}")]
     UnexpectedActivation {
         /// The proposed call.
         proposed: Box<ActivateSettlement>,
-        /// The call that this signer would make, or `None` if no
-        /// settlement sweep has confirmed.
+        /// The call that this signer has for the proposed height, or `None`
+        /// if the last sweep up to it, or a later one, is not a settlement
+        /// sweep.
         expected: Option<Box<ActivateSettlement>>,
     },
 
-    /// An `activate` call was proposed while requests in earlier kinds of
-    /// sweeps still need their completion through the original contracts,
-    /// which cannot complete them after it.
-    #[error("{deposits} swept deposits and {withdrawals} swept withdrawals are not completed")]
-    SweptRequestsNotCompleted {
-        /// The number of swept deposits without a completion.
-        deposits: usize,
-        /// The number of swept withdrawals without a completion.
-        withdrawals: usize,
-    },
+    /// An `activate` call starts after a sweep whose requests still need
+    /// their completion through the original contracts, which cannot complete
+    /// them after it. The height is that of the first such sweep.
+    #[error("requests in a sweep confirmed at height {0} are not completed")]
+    SweptRequestsNotCompleted(BitcoinBlockHeight),
+
+    /// The UTXO in an `activate` call is this many Bitcoin blocks below the
+    /// last one that would do, which is too many. `sbtc-settlement` would
+    /// have to settle every sweep in between before it gets to new requests.
+    #[error("the activate call starts {0} bitcoin blocks too early")]
+    ActivationTooEarly(u64),
 
     /// A `settle` call is not one this signer would make for any confirmed
     /// sweep that `sbtc-settlement` has not settled.

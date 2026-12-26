@@ -103,4 +103,16 @@ pub enum SignerConfigError {
         /// The effective v2 signing activation height.
         v2_signing_block_height: u64,
     },
+
+    /// The settlement contracts can only settle settlement sweeps, so the
+    /// signers must make those before they activate the contracts.
+    #[error(
+        "settlement activation height {activation_height} must be greater than or equal to settlement sweep height {sweep_height}"
+    )]
+    SettlementActivationBeforeSweeps {
+        /// The configured activation height.
+        activation_height: u64,
+        /// The configured height for making settlement sweeps.
+        sweep_height: u64,
+    },
 }

@@ -98,7 +98,7 @@ message SettlementContractDeploy {
 
 // The `activate` contract call of sbtc-settlement.
 message ActivateSettlement {
-  // The signers' UTXO that the first settlement sweep spends.
+  // The signers' UTXO that the first sweep to settle spends.
   bitcoin.OutPoint outpoint = 1;
   // The height of the bitcoin block that confirmed the UTXO.
   uint64 height = 2;
@@ -106,12 +106,8 @@ message ActivateSettlement {
   stacks.StacksAddress deployer = 3;
   // The amount of the signers' UTXO, in sats.
   uint64 amount = 4;
-  // The hash of the bitcoin block that confirmed the first settlement
-  // sweep.
-  bitcoin.BitcoinBlockHash sweep_block_hash = 5;
-  // The height of the bitcoin block that confirmed the first settlement
-  // sweep.
-  uint64 sweep_block_height = 6;
+  // The hash of the bitcoin block that confirmed the UTXO.
+  bitcoin.BitcoinBlockHash utxo_block_hash = 5;
 }
 
 // An STX transfer from a previous signer principal to the current one.

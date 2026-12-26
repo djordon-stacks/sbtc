@@ -635,8 +635,7 @@ impl From<ActivateSettlement> for proto::ActivateSettlement {
             outpoint: Some(value.utxo.outpoint.into()),
             height: *value.utxo.height,
             amount: value.utxo.amount,
-            sweep_block_height: *value.sweep_block_height,
-            sweep_block_hash: Some(value.sweep_block_hash.into()),
+            utxo_block_hash: Some(value.utxo_block_hash.into()),
             deployer: Some(value.deployer.into()),
         }
     }
@@ -651,8 +650,7 @@ impl TryFrom<proto::ActivateSettlement> for ActivateSettlement {
                 height: value.height.into(),
                 amount: value.amount,
             },
-            sweep_block_height: value.sweep_block_height.into(),
-            sweep_block_hash: value.sweep_block_hash.required()?.try_into()?,
+            utxo_block_hash: value.utxo_block_hash.required()?.try_into()?,
             deployer: value.deployer.required()?.try_into()?,
         })
     }
@@ -2160,8 +2158,7 @@ mod tests {
                 height: 899_u64.into(),
                 amount: 5_000,
             },
-            sweep_block_height: 901_u64.into(),
-            sweep_block_hash: BitcoinBlockHash::from([3; 32]),
+            utxo_block_hash: BitcoinBlockHash::from([3; 32]),
             deployer: deployer.clone(),
         };
         let reject = RejectExpiredWithdrawal { request_id: 9, deployer };

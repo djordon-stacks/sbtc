@@ -1,16 +1,16 @@
 //! Stacks transactions for the settlement contracts.
 //!
 //! The signers deploy the settlement contracts from their multisig wallet as
-//! soon as they are configured. From the activation height their sweeps are
-//! settlement sweeps. Once one confirms, a single `activate` call moves the
-//! deposit, withdrawal and governance roles to the settlement contracts.
-//! The original contracts cannot complete a request after that, so it also
-//! waits until everything in earlier kinds of sweeps is completed through
-//! them.
+//! soon as they are configured. From the sweep height their sweeps are
+//! settlement sweeps, which the original contracts complete like any other
+//! sweep. From the activation height, a single `activate` call moves the
+//! deposit, withdrawal and governance roles to the settlement contracts. It
+//! starts after the last settlement sweep for which the original contracts
+//! have completed every request up to there.
 //!
-//! The signers call `settle` for each confirmed settlement sweep, and
-//! `reject` for expired withdrawal requests, from the same wallet, though
-//! anyone can call both.
+//! After that the signers call `settle` for each later sweep, which skips
+//! the requests that are already completed, and `reject` for expired
+//! withdrawal requests, from the same wallet, though anyone can call both.
 //!
 //! See `contracts/SETTLEMENT.md` for the contracts' interface.
 
@@ -36,11 +36,15 @@ use clarity::vm::types::SequenceData;
 use clarity::vm::types::TupleData;
 use clarity::vm::types::TupleTypeSignature;
 use clarity::vm::types::TypeSignature;
+use futures::StreamExt as _;
+use futures::TryStreamExt as _;
+use futures::stream;
 use sbtc::deposits::has_supported_contract_name;
 use sbtc::settlement::SettleArgs;
 use sbtc::settlement::txid_stacks_bytes;
 
 use crate::bitcoin::BitcoinInteract as _;
+use crate::config::SignerConfig;
 use crate::context::Context;
 use crate::emily_client::EmilyInteract as _;
 use crate::error::Error;
@@ -90,6 +94,15 @@ pub const SETTLEMENT_CONTRACTS: [SmartContract; 4] = [
     SmartContract::SbtcSettlementWithdrawal,
     SmartContract::SbtcSettlement,
 ];
+
+/// The most requests that we ask our Stacks node about at the same time when
+/// checking whether the original contracts have completed them.
+const MAX_CONCURRENT_STATUS_READS: usize = 16;
+
+/// The most Bitcoin blocks that the UTXO in an `activate` call can be below
+/// the last one that would do. The coordinator picks the last one, but more
+/// requests can be completed by the time that we get its call.
+const MAX_ACTIVATION_START_LAG: u64 = 10;
 
 /// The original sBTC contracts that the settlement contracts call.
 const SBTC_CONTRACT_REFERENCES: [&str; 3] =
@@ -274,23 +287,22 @@ impl SettlementUtxo {
 /// The `activate` call of `sbtc-settlement`, made by the signers' multisig
 /// wallet.
 ///
-/// It starts `sbtc-settlement` at the signers' UTXO that the first
-/// settlement sweep spends, and moves the deposit, withdrawal and governance
-/// roles to the settlement contracts, all in one call.
+/// It starts `sbtc-settlement` at the signers' UTXO that a settlement sweep
+/// created, and moves the deposit, withdrawal and governance roles to the
+/// settlement contracts, all in one call.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct ActivateSettlement {
-    /// The signers' UTXO that the first settlement sweep spends.
+    /// The signers' UTXO that the first sweep to settle spends. A settlement
+    /// sweep created it, and a later sweep may already have spent it.
     pub utxo: SettlementUtxo,
-    /// The height of the block that confirmed the first settlement sweep.
-    pub sweep_block_height: BitcoinBlockHeight,
-    /// The hash of the block that confirmed the first settlement sweep.
+    /// The hash of the block that confirmed the UTXO.
     ///
-    /// A reorg can put this call back in the mempool and confirm another
-    /// sweep of the UTXO, one of an earlier kind. If this call then
-    /// succeeded, no contract could complete that sweep's requests. The
-    /// reorg changes this hash, which makes this call fail. The same holds
-    /// for a reorg of any sweep before this one.
-    pub sweep_block_hash: BitcoinBlockHash,
+    /// After a Bitcoin reorg, Stacks nodes run this call again on the new
+    /// fork. If the reorg moved a sweep up to and including the one that
+    /// created the UTXO, that sweep's completions fail there, and the
+    /// original contracts need their roles to complete it. Such a reorg
+    /// changes this hash, which makes this call fail too.
+    pub utxo_block_hash: BitcoinBlockHash,
     /// The address that deployed `sbtc-settlement`.
     pub deployer: StacksAddress,
 }
@@ -315,21 +327,23 @@ impl AsContractCall for ActivateSettlement {
     fn as_contract_args(&self) -> Vec<ClarityValue> {
         vec![
             self.utxo.as_clarity_value(),
-            ClarityValue::UInt((*self.sweep_block_height).into()),
-            buff(self.sweep_block_hash.to_le_bytes().to_vec()),
+            buff(self.utxo_block_hash.to_le_bytes().to_vec()),
         ]
     }
 
-    /// Activate only when every later sweep is a settlement sweep, and
-    /// nothing swept earlier still needs the original contracts:
+    /// Activate only when no request is left to the original contracts,
+    /// which cannot complete any after this call:
     ///
     /// 1. The activation height has passed, the settlement contracts are
     ///    deployed and `sbtc-settlement` is not active yet.
-    /// 2. A settlement sweep has confirmed. The UTXO is the one that the
-    ///    first one spent, and the block is the one that confirmed that
-    ///    sweep. See [`activate_call`].
-    /// 3. The original contracts have completed every request in earlier
-    ///    kinds of sweeps, since they cannot after this call.
+    /// 2. The last sweep confirmed at or below the UTXO's height created it,
+    ///    in the block that the call names, and is a settlement sweep. So
+    ///    every sweep after it is one too. See [`activate_call`].
+    /// 3. The original contracts have completed every request in the sweeps
+    ///    up to that one.
+    /// 4. Its UTXO is at most [`MAX_ACTIVATION_START_LAG`] Bitcoin blocks
+    ///    below the last one that would do, since `sbtc-settlement` has to
+    ///    settle every sweep in between before it gets to new requests.
     async fn validate<C>(&self, ctx: &C, req_ctx: &ReqContext) -> Result<(), Error>
     where
         C: Context + Send + Sync,
@@ -353,7 +367,8 @@ impl AsContractCall for ActivateSettlement {
             return Err(Error::SettlementAlreadyInitialized);
         }
 
-        let expected = activate_call(ctx, &req_ctx.chain_tip).await?;
+        let start_height = self.utxo.height;
+        let expected = activate_call_at(ctx, &req_ctx.chain_tip, start_height).await?;
         if expected.as_ref() != Some(self) {
             return Err(Error::UnexpectedActivation {
                 proposed: Box::new(self.clone()),
@@ -361,74 +376,136 @@ impl AsContractCall for ActivateSettlement {
             });
         }
 
-        check_swept_requests_completed(ctx, req_ctx).await
+        let incomplete_height = first_incomplete_height(ctx, &req_ctx.chain_tip).await?;
+        if let Some(height) = incomplete_height
+            && height <= start_height
+        {
+            return Err(Error::SweptRequestsNotCompleted(height));
+        }
+
+        let max_height = max_start_height(&req_ctx.chain_tip, incomplete_height);
+        let latest = activate_call_at(ctx, &req_ctx.chain_tip, max_height).await?;
+        // Every sweep after a settlement sweep is one too, so there is
+        // always a latest call. If not, no contract could complete the last
+        // sweep after this call.
+        let Some(latest) = latest else {
+            return Err(Error::UnexpectedActivation {
+                proposed: Box::new(self.clone()),
+                expected: None,
+            });
+        };
+        let start_lag = *latest.utxo.height.saturating_sub(start_height);
+        if start_lag > MAX_ACTIVATION_START_LAG {
+            return Err(Error::ActivationTooEarly(start_lag));
+        }
+        Ok(())
     }
 }
 
-/// Return an error unless the original contracts have completed every
-/// request in a sweep that is not a settlement sweep.
+/// Return the height of the first confirmed sweep with a request that the
+/// original contracts have not completed, or `None` if they have completed
+/// all of them.
 ///
-/// Our database only has the completions in Stacks blocks up to the last
-/// Bitcoin block, so this asks the contract about the rest. That way, the
-/// signers can activate `sbtc-settlement` in the tenure that completes the
-/// last requests.
-pub async fn check_swept_requests_completed<C>(ctx: &C, req_ctx: &ReqContext) -> Result<(), Error>
+/// This looks at the sweeps from [`first_checked_height`], and goes by their
+/// inputs and outputs. So it also finds requests that this signer does not
+/// have, or that are too old for the coordinator to complete. It asks the
+/// contracts which are completed, since our database only has the
+/// completions in Stacks blocks up to the last Bitcoin block.
+async fn first_incomplete_height<C>(
+    ctx: &C,
+    chain_tip: &BitcoinBlockRef,
+) -> Result<Option<BitcoinBlockHeight>, Error>
 where
     C: Context + Send + Sync,
 {
     let db = ctx.get_storage();
     let stacks = ctx.get_stacks_client();
     let sbtc_deployer = &ctx.config().signer.deployer;
-    let chain_tip = &req_ctx.chain_tip.block_hash;
-    let stacks_tip = &req_ctx.stacks_chain_tip;
-    let window = req_ctx.context_window;
+    let min_height = first_checked_height(&ctx.config().signer)?;
 
-    let mut deposits = 0;
-    for request in db
-        .get_swept_deposit_requests(chain_tip, stacks_tip, window)
-        .await?
-    {
-        // No contract can mint to these recipients, so waiting for them
-        // would only hold up activation.
-        if !has_supported_contract_name(&request.recipient) {
-            continue;
-        }
-        let outpoint = request.deposit_outpoint();
-        if !stacks
-            .is_deposit_completed(sbtc_deployer, &outpoint)
-            .await?
-        {
-            deposits += 1;
-        }
-    }
-    let mut withdrawals = 0;
-    for request in db
-        .get_swept_withdrawal_requests(chain_tip, stacks_tip, window)
-        .await?
-    {
-        if !stacks
-            .is_withdrawal_completed(sbtc_deployer, request.request_id)
-            .await?
-        {
-            withdrawals += 1;
-        }
-    }
-    if deposits > 0 || withdrawals > 0 {
-        return Err(Error::SweptRequestsNotCompleted { deposits, withdrawals });
-    }
-    Ok(())
+    let swept_deposits = db
+        .get_swept_deposits(&chain_tip.block_hash, min_height)
+        .await?;
+    // No contract can mint to a recipient with an unsupported name, so
+    // waiting for one would only hold up activation.
+    let mintable_deposits = swept_deposits.into_iter().filter(|deposit| {
+        deposit
+            .recipient
+            .as_ref()
+            .is_none_or(|recipient| has_supported_contract_name(recipient))
+    });
+    let deposit_height = stream::iter(mintable_deposits)
+        .map(|deposit| {
+            let stacks = stacks.clone();
+            async move {
+                let is_completed = stacks
+                    .is_deposit_completed(sbtc_deployer, &deposit.outpoint())
+                    .await?;
+                Ok::<_, Error>((!is_completed).then_some(deposit.sweep_block_height))
+            }
+        })
+        .buffer_unordered(MAX_CONCURRENT_STATUS_READS)
+        .try_fold(None, lower_height)
+        .await?;
+
+    let swept_withdrawals = db
+        .get_swept_withdrawals(&chain_tip.block_hash, min_height)
+        .await?;
+    stream::iter(swept_withdrawals)
+        .map(|withdrawal| {
+            let stacks = stacks.clone();
+            async move {
+                let is_completed = stacks
+                    .is_withdrawal_completed(sbtc_deployer, withdrawal.request_id)
+                    .await?;
+                Ok::<_, Error>((!is_completed).then_some(withdrawal.sweep_block_height))
+            }
+        })
+        .buffer_unordered(MAX_CONCURRENT_STATUS_READS)
+        .try_fold(deposit_height, lower_height)
+        .await
 }
 
-/// Build the `activate` call, which starts `sbtc-settlement` at the signers'
-/// UTXO that the first settlement sweep spent, or return `None` if no
-/// settlement sweep has confirmed.
+/// Return the lower of two heights, ignoring those that are `None`.
+async fn lower_height(
+    left: Option<BitcoinBlockHeight>,
+    right: Option<BitcoinBlockHeight>,
+) -> Result<Option<BitcoinBlockHeight>, Error> {
+    Ok(left.into_iter().chain(right).min())
+}
+
+/// Return the lowest Bitcoin height with sweeps whose requests must be
+/// completed before the settlement contracts are activated.
 ///
-/// Before then a sweep of an earlier kind can still spend the signers' UTXO,
-/// and the original contracts could not complete its requests after
-/// `activate`. A sweep that was signed can confirm for as long as its inputs
-/// are unspent, even after it is replaced in our mempool, and we do not
-/// know of every sweep that was signed. A confirmed settlement sweep spends
-/// the UTXO that such a sweep needs.
+/// This is `context_window` blocks before the first settlement sweeps. The
+/// coordinator does not complete requests in sweeps that were already older
+/// than that. The height is fixed, so a request that is not completed cannot
+/// age out of the check.
+///
+/// # Notes
+///
+/// The check does not find a request in an earlier sweep that was never
+/// completed, and no contract can complete it after the activation.
+fn first_checked_height(config: &SignerConfig) -> Result<BitcoinBlockHeight, Error> {
+    let settlement = config
+        .settlement
+        .as_ref()
+        .ok_or(Error::SettlementNotConfigured)?;
+    let context_window = u64::from(config.context_window);
+    Ok(settlement.sweep_height.saturating_sub(context_window))
+}
+
+/// Build the `activate` call, which starts `sbtc-settlement` after the last
+/// sweep for which the original contracts have completed every request up to
+/// there, or return `None` if that is not a settlement sweep.
+///
+/// A sweep that was signed can confirm for as long as its inputs are
+/// unspent, even after it is replaced in our mempool, and we do not know of
+/// every sweep that was signed. If one of an earlier kind confirmed after
+/// `activate`, no contract could complete its requests. None can spend a UTXO
+/// that a settlement sweep created: Bitcoin only confirms a settlement sweep
+/// above its locktime, which is at or above the sweep height, and the signers
+/// only make settlement sweeps from there.
 pub async fn activate_call<C>(
     ctx: &C,
     chain_tip: &BitcoinBlockRef,
@@ -436,25 +513,52 @@ pub async fn activate_call<C>(
 where
     C: Context + Send + Sync,
 {
+    let incomplete_height = first_incomplete_height(ctx, chain_tip).await?;
+    let max_height = max_start_height(chain_tip, incomplete_height);
+    activate_call_at(ctx, chain_tip, max_height).await
+}
+
+/// Return the highest Bitcoin height that `sbtc-settlement` can start from,
+/// given the height of the first sweep that is not completed, if any.
+fn max_start_height(
+    chain_tip: &BitcoinBlockRef,
+    incomplete_height: Option<BitcoinBlockHeight>,
+) -> BitcoinBlockHeight {
+    match incomplete_height {
+        Some(height) => height.saturating_sub(1_u64),
+        None => chain_tip.block_height,
+    }
+}
+
+/// Build the `activate` call that starts `sbtc-settlement` after the last
+/// sweep confirmed at or below `max_height`, or return `None` if that is not
+/// a settlement sweep.
+async fn activate_call_at<C>(
+    ctx: &C,
+    chain_tip: &BitcoinBlockRef,
+    max_height: BitcoinBlockHeight,
+) -> Result<Option<ActivateSettlement>, Error>
+where
+    C: Context + Send + Sync,
+{
     let config = &ctx.config().signer;
-    let activation_height = config
+    let sweep_height = config
         .settlement
         .as_ref()
         .ok_or(Error::SettlementNotConfigured)?
-        .activation_height;
-    let first_sweep = ctx
+        .sweep_height;
+    let last_sweep = ctx
         .get_storage()
-        .get_first_settlement_sweep(&chain_tip.block_hash, activation_height)
+        .get_last_settlement_sweep(&chain_tip.block_hash, sweep_height, max_height)
         .await?;
 
-    Ok(first_sweep.map(|sweep| ActivateSettlement {
+    Ok(last_sweep.map(|sweep| ActivateSettlement {
         utxo: SettlementUtxo {
-            outpoint: OutPoint::new(sweep.prevout_txid.into(), sweep.prevout_output_index),
-            height: sweep.prevout_block_height,
+            outpoint: OutPoint::new(sweep.txid.into(), 0),
+            height: sweep.block_height,
             amount: sweep.amount,
         },
-        sweep_block_height: sweep.sweep_block_height,
-        sweep_block_hash: sweep.sweep_block_hash,
+        utxo_block_hash: sweep.block_hash,
         deployer: config.settlement_deployer(),
     }))
 }
@@ -652,7 +756,7 @@ impl UnsettledSweep {
 /// Build the `settle` call for a confirmed sweep.
 ///
 /// Everything but the deposit recipients comes from Bitcoin Core. See
-/// [`find_swept_deposit`] for those. The sweep's `OP_RETURN` commitment
+/// [`deposit_recipient`] for those. The sweep's `OP_RETURN` commitment
 /// checks all of it.
 pub async fn settle_call<C>(ctx: &C, sweep: &UnsettledSweep) -> Result<Option<SettleCall>, Error>
 where
@@ -685,10 +789,8 @@ where
     let mut recipients = HashMap::new();
     for (input, prevout) in tx_info.tx.input.iter().zip(&prevouts).skip(1) {
         let outpoint = input.previous_output;
-        let deposit = find_swept_deposit(ctx, outpoint, prevout)
-            .await?
-            .ok_or(Error::MissingDepositRequest(outpoint))?;
-        recipients.insert(outpoint, deposit.recipient);
+        let recipient = deposit_recipient(ctx, outpoint, prevout).await?;
+        recipients.insert(outpoint, recipient);
     }
 
     let Some(merkle_block) = bitcoin.get_tx_out_proof(&txid, block_hash).await? else {
@@ -699,32 +801,19 @@ where
     Ok(Some(SettleCall { args, deployer }))
 }
 
-/// What the signers need from a swept deposit's request to mint it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SweptDeposit {
-    /// The principal to mint to.
-    pub recipient: PrincipalData,
-    /// The deposit's amount, in sats.
-    pub amount: u64,
-    /// The most that the deposit pays of the sweep's fee, in sats.
-    pub max_fee: u64,
-}
-
-/// Find the request of a swept deposit, whose output is `tx_out`. Returns
-/// `None` if neither we nor Emily have it.
+/// Return the recipient of a swept deposit, whose output is `tx_out`.
 ///
 /// We only store deposit requests while their outputs are unspent, so we
-/// lack the ones we missed before the sweep confirmed. If too many signers
-/// lack one then its mint never gets enough signatures. For those we ask
-/// Emily for the request, and check it against the output that Bitcoin Core
-/// returned. The output commits to the deposit script, and the script to the
-/// recipient and the max fee, so this trusts neither Emily nor the
-/// coordinator.
-pub async fn find_swept_deposit<C>(
+/// lack the ones we missed before the sweep confirmed, and settlement would
+/// stop at the sweep. For those we ask Emily for the request, and check it
+/// against the output that Bitcoin Core returned. The output commits to the
+/// deposit script, and the script to the recipient, so this trusts neither
+/// Emily nor the coordinator.
+async fn deposit_recipient<C>(
     ctx: &C,
     outpoint: OutPoint,
     tx_out: &TxOut,
-) -> Result<Option<SweptDeposit>, Error>
+) -> Result<PrincipalData, Error>
 where
     C: Context + Send + Sync,
 {
@@ -734,27 +823,16 @@ where
         .get_deposit_request(&txid, outpoint.vout)
         .await?;
     if let Some(request) = stored {
-        return Ok(Some(SweptDeposit {
-            recipient: request.recipient.into(),
-            amount: request.amount,
-            max_fee: request.max_fee,
-        }));
+        return Ok(request.recipient.into());
     }
 
     let request = ctx
         .get_emily_client()
         .get_deposit(&txid, outpoint.vout)
-        .await?;
-    let Some(request) = request else {
-        return Ok(None);
-    };
+        .await?
+        .ok_or(Error::MissingDepositRequest(outpoint))?;
     let is_mainnet = ctx.config().signer.network.is_mainnet();
-    let info = request.validate_tx_out(tx_out, is_mainnet)?;
-    Ok(Some(SweptDeposit {
-        recipient: info.recipient,
-        amount: info.amount,
-        max_fee: info.max_fee,
-    }))
+    Ok(request.validate_tx_out(tx_out, is_mainnet)?.recipient)
 }
 
 /// The state of `sbtc-settlement` that the signers act on.
@@ -838,22 +916,6 @@ where
     Ok(true)
 }
 
-/// Return whether a sweep proposed on top of a chain tip at `height` is a
-/// settlement sweep: the activation height has passed and the settlement
-/// contracts are deployed.
-///
-/// `sbtc-settlement` need not be active yet. The signers activate it once
-/// the first settlement sweep confirms, and settle the sweep after that.
-pub fn makes_settlement_sweeps<C>(ctx: &C, height: BitcoinBlockHeight) -> bool
-where
-    C: Context,
-{
-    let state = ctx.state();
-    state.settlement_active()
-        || (state.settlement_contracts_deployed()
-            && ctx.config().signer.is_settlement_activated(height))
-}
-
 /// Build a Clarity buffer.
 fn buff(data: Vec<u8>) -> ClarityValue {
     ClarityValue::Sequence(SequenceData::Buffer(BuffData { data }))
@@ -873,8 +935,6 @@ pub fn reject_is_due(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use test_case::test_case;
 
     use crate::config::SettlementConfig;
     use crate::testing::context::BuildContext as _;
@@ -945,45 +1005,6 @@ mod tests {
         );
     }
 
-    /// Sweeps are settlement sweeps from the activation height if the
-    /// settlement contracts are deployed, and always once
-    /// `sbtc-settlement` is active.
-    #[test_case(false, false, 100, false; "not deployed at the activation height")]
-    #[test_case(true, false, 99, false; "deployed before the activation height")]
-    #[test_case(true, false, 100, true; "deployed at the activation height")]
-    #[test_case(true, true, 100, true; "active")]
-    fn settlement_sweeps_start_at_the_activation_height(
-        is_deployed: bool,
-        is_active: bool,
-        height: u64,
-        expected: bool,
-    ) {
-        let ctx = TestContext::builder()
-            .with_in_memory_storage()
-            .with_mocked_clients()
-            .modify_settings(|settings| {
-                settings.signer.settlement = Some(SettlementConfig {
-                    activation_height: 100_u64.into(),
-                    deployer: None,
-                });
-            })
-            .build();
-        if is_deployed {
-            ctx.state().set_settlement_contracts_deployed();
-        }
-        if is_active {
-            let utxo = SettlementUtxo {
-                outpoint: OutPoint::null(),
-                height: 99_u64.into(),
-                amount: 1,
-            };
-            let expiry_height = 99_u64.into();
-            let state = SettlementState { utxo, expiry_height };
-            ctx.state().set_settlement_state(Some(state));
-        }
-        assert_eq!(makes_settlement_sweeps(&ctx, height.into()), expected);
-    }
-
     /// The first screened request is kept only once its Bitcoin height is
     /// below the withdrawal finality height, and then it stays.
     #[tokio::test]
@@ -993,6 +1014,7 @@ mod tests {
             .with_mocked_clients()
             .modify_settings(|settings| {
                 settings.signer.settlement = Some(SettlementConfig {
+                    sweep_height: 100_u64.into(),
                     activation_height: 100_u64.into(),
                     deployer: None,
                 });

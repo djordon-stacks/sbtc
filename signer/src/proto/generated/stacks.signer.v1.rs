@@ -205,7 +205,7 @@ pub struct SettlementContractDeploy {
 /// The `activate` contract call of sbtc-settlement.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ActivateSettlement {
-    /// The signers' UTXO that the first settlement sweep spends.
+    /// The signers' UTXO that the first sweep to settle spends.
     #[prost(message, optional, tag = "1")]
     pub outpoint: ::core::option::Option<super::super::super::bitcoin::OutPoint>,
     /// The height of the bitcoin block that confirmed the UTXO.
@@ -217,16 +217,11 @@ pub struct ActivateSettlement {
     /// The amount of the signers' UTXO, in sats.
     #[prost(uint64, tag = "4")]
     pub amount: u64,
-    /// The hash of the bitcoin block that confirmed the first settlement
-    /// sweep.
+    /// The hash of the bitcoin block that confirmed the UTXO.
     #[prost(message, optional, tag = "5")]
-    pub sweep_block_hash: ::core::option::Option<
+    pub utxo_block_hash: ::core::option::Option<
         super::super::super::bitcoin::BitcoinBlockHash,
     >,
-    /// The height of the bitcoin block that confirmed the first settlement
-    /// sweep.
-    #[prost(uint64, tag = "6")]
-    pub sweep_block_height: u64,
 }
 /// An STX transfer from a previous signer principal to the current one.
 #[derive(Clone, PartialEq, ::prost::Message)]

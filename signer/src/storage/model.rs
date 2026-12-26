@@ -684,23 +684,50 @@ pub struct BitcoinTxRef {
     pub block_hash: BitcoinBlockHash,
 }
 
-/// The first confirmed settlement sweep and the signers' UTXO it spent.
+/// A confirmed settlement sweep, and the signers' UTXO that it created.
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, sqlx::FromRow)]
-pub struct FirstSettlementSweep {
-    /// The transaction that created the UTXO.
-    pub prevout_txid: BitcoinTxId,
-    /// The index of the UTXO in that transaction.
-    #[sqlx(try_from = "i32")]
-    pub prevout_output_index: u32,
-    /// The amount of the UTXO, in sats.
+pub struct SettlementSweep {
+    /// The ID of the sweep. Its first output is the signers' UTXO.
+    pub txid: BitcoinTxId,
+    /// The amount of the signers' UTXO, in sats.
     #[sqlx(try_from = "i64")]
     pub amount: u64,
-    /// The height of the block that confirmed the UTXO.
-    pub prevout_block_height: BitcoinBlockHeight,
+    /// The height of the block that confirmed the sweep.
+    pub block_height: BitcoinBlockHeight,
+    /// The hash of the block that confirmed the sweep.
+    pub block_hash: BitcoinBlockHash,
+}
+
+/// A withdrawal request that a confirmed sweep paid.
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, sqlx::FromRow)]
+pub struct SweptWithdrawal {
+    /// The ID of the request.
+    #[sqlx(try_from = "i64")]
+    pub request_id: u64,
     /// The height of the block that confirmed the sweep.
     pub sweep_block_height: BitcoinBlockHeight,
-    /// The hash of the block that confirmed the sweep.
-    pub sweep_block_hash: BitcoinBlockHash,
+}
+
+/// A deposit that a confirmed sweep spent.
+#[derive(Debug, Clone, Hash, PartialEq, Eq, sqlx::FromRow)]
+pub struct SweptDeposit {
+    /// The transaction that made the deposit.
+    pub txid: BitcoinTxId,
+    /// The index of the deposit in that transaction's outputs.
+    #[sqlx(try_from = "i32")]
+    pub output_index: u32,
+    /// The recipient of the minted sBTC, or `None` if we do not have the
+    /// deposit request.
+    pub recipient: Option<StacksPrincipal>,
+    /// The height of the block that confirmed the sweep.
+    pub sweep_block_height: BitcoinBlockHeight,
+}
+
+impl SweptDeposit {
+    /// The outpoint of the deposit.
+    pub fn outpoint(&self) -> OutPoint {
+        OutPoint::new(self.txid.into(), self.output_index)
+    }
 }
 
 /// A deposit request with a response bitcoin transaction that has been

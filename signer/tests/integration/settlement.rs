@@ -1,8 +1,6 @@
 //! Tests for moving the protocol to the settlement contracts.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bitcoin::Amount;
@@ -78,6 +76,7 @@ use signer::storage::model::BitcoinBlock;
 use signer::storage::model::BitcoinBlockHash;
 use signer::storage::model::BitcoinTxRef;
 use signer::storage::model::DepositRequest;
+use signer::storage::model::SettlementSweep;
 use signer::storage::model::SignerKeySet;
 use signer::storage::model::StacksBlock;
 use signer::storage::model::ToLittleEndianOrder as _;
@@ -244,8 +243,8 @@ impl SettlementSetup {
     }
 
     /// Record a deposit request and a withdrawal request that the sweep
-    /// fulfills.
-    async fn write_swept_requests(&self, sweep: Txid) {
+    /// fulfills. Returns the outpoint of the deposit.
+    async fn write_swept_requests(&self, sweep: Txid) -> OutPoint {
         let deposit = DepositRequest {
             // This recipient's contract name is not too long.
             recipient: PrincipalData::from(StacksAddress::burn_address(false)).into(),
@@ -273,6 +272,7 @@ impl SettlementSetup {
             .write_withdrawal_tx_output(&withdrawal_output)
             .await
             .unwrap();
+        deposit.outpoint()
     }
 }
 
@@ -287,25 +287,22 @@ fn op_return(version: u8, size: usize) -> ScriptBuf {
         .into_script()
 }
 
-/// The configuration that moves to the settlement contracts at `height`.
+/// The configuration that makes settlement sweeps from height 1, and moves
+/// to the settlement contracts at `height`.
 fn settlement_config(height: u64, deployer: Option<StacksAddress>) -> SettlementConfig {
     SettlementConfig {
+        sweep_height: 1_u64.into(),
         activation_height: height.into(),
         deployer,
     }
 }
 
-/// Requests in settlement sweeps are not completed through the original
-/// contracts. The push of the `OP_RETURN` data has another length byte when
-/// the data is longer than 75 bytes.
-#[test_case(op_return(1, 41), 1; "version 1")]
-#[test_case(op_return(2, 41), 1; "version 2")]
-#[test_case(op_return(2, 80), 1; "version 2 with a long push")]
-#[test_case(op_return(3, 35), 0; "settlement sweep")]
-#[test_case(op_return(3, 75), 0; "settlement sweep with the longest short push")]
-#[test_case(op_return(3, 76), 0; "settlement sweep with the shortest long push")]
+/// The original contracts complete the requests in every kind of sweep.
+#[test_case(op_return(1, 41); "version 1")]
+#[test_case(op_return(2, 41); "version 2")]
+#[test_case(op_return(3, 35); "settlement sweep")]
 #[tokio::test]
-async fn swept_requests_leave_out_settlement_sweeps(script: ScriptBuf, expected: usize) {
+async fn original_contracts_complete_every_sweep(script: ScriptBuf) {
     let signer_keys: [PublicKey; 3] = Faker.fake_with_rng(&mut get_rng());
     let setup = SettlementSetup::new(&signer_keys).await;
     setup.write_sweep(2, 3, setup.utxo, script).await;
@@ -324,8 +321,89 @@ async fn swept_requests_leave_out_settlement_sweeps(script: ScriptBuf, expected:
         .get_swept_withdrawal_requests(&tip, &stacks_tip, 100)
         .await
         .unwrap();
-    assert_eq!(deposits.len(), expected);
-    assert_eq!(withdrawals.len(), expected);
+    assert_eq!(deposits.len(), 1);
+    assert_eq!(withdrawals.len(), 1);
+
+    testing::storage::drop_db(setup.db).await;
+}
+
+/// Only a settlement sweep in the range of heights is found. The push of the
+/// `OP_RETURN` data has another length byte when the data is longer than 75
+/// bytes.
+#[test_case(op_return(1, 41), 3, 3, false; "version 1")]
+#[test_case(op_return(2, 41), 3, 3, false; "version 2")]
+#[test_case(op_return(2, 80), 3, 3, false; "version 2 with a long push")]
+#[test_case(op_return(3, 35), 3, 3, true; "settlement sweep")]
+#[test_case(op_return(3, 75), 3, 3, true; "settlement sweep with the longest short push")]
+#[test_case(op_return(3, 76), 3, 3, true; "settlement sweep with the shortest long push")]
+#[test_case(op_return(3, 35), 4, 5, false; "settlement sweep below the minimum height")]
+#[test_case(op_return(3, 35), 1, 2, false; "settlement sweep above the maximum height")]
+#[tokio::test]
+async fn settlement_sweeps_are_found(
+    script: ScriptBuf,
+    min_height: u64,
+    max_height: u64,
+    is_found: bool,
+) {
+    let signer_keys: [PublicKey; 3] = Faker.fake_with_rng(&mut get_rng());
+    let setup = SettlementSetup::new(&signer_keys).await;
+    setup.write_sweep(2, 3, setup.utxo, script).await;
+
+    let sweep = setup
+        .db
+        .get_last_settlement_sweep(&setup.tip(), min_height.into(), max_height.into())
+        .await
+        .unwrap();
+    let expected = SettlementSweep {
+        txid: Txid::from_byte_array([2; 32]).into(),
+        amount: UTXO_AMOUNT,
+        block_height: 3_u64.into(),
+        block_hash: setup.chain[3].block_hash,
+    };
+    assert_eq!(sweep, is_found.then_some(expected));
+
+    testing::storage::drop_db(setup.db).await;
+}
+
+/// The swept deposits and withdrawals come from the sweeps, so they include
+/// the ones that this signer has no request for. Those in sweeps below the
+/// minimum height, or in reorged ones, are left out.
+#[tokio::test]
+async fn swept_requests_come_from_the_sweeps() {
+    let signer_keys: [PublicKey; 3] = Faker.fake_with_rng(&mut get_rng());
+    let setup = SettlementSetup::new(&signer_keys).await;
+    let sweep = Txid::from_byte_array([2; 32]);
+    setup.write_sweep(2, 3, setup.utxo, op_return(3, 35)).await;
+    setup.write_swept_requests(sweep).await;
+    let unknown = OutPoint::new(Txid::from_byte_array([7; 32]), 1);
+    setup
+        .write_input(sweep, unknown, TxPrevoutType::Deposit)
+        .await;
+
+    let (db, tip) = (&setup.db, setup.tip());
+    let deposits = db.get_swept_deposits(&tip, 3_u64.into()).await.unwrap();
+    let withdrawals = db.get_swept_withdrawals(&tip, 3_u64.into()).await.unwrap();
+    assert_eq!(deposits.len(), 2);
+    assert_eq!(withdrawals.len(), 1);
+    assert_eq!(withdrawals[0].sweep_block_height, 3_u64.into());
+    for deposit in deposits {
+        assert_eq!(deposit.sweep_block_height, 3_u64.into());
+        let is_unknown = deposit.outpoint() == unknown;
+        assert_eq!(deposit.recipient.is_none(), is_unknown);
+    }
+
+    // The sweep is below height 4, and not on a fork from height 2.
+    let mut fork_tip = setup.chain[2].new_child();
+    db.write_bitcoin_block(&fork_tip).await.unwrap();
+    fork_tip = fork_tip.new_child();
+    db.write_bitcoin_block(&fork_tip).await.unwrap();
+    for (tip, min_height) in [(tip, 4_u64), (fork_tip.block_hash, 3)] {
+        let min_height = min_height.into();
+        let deposits = db.get_swept_deposits(&tip, min_height).await.unwrap();
+        let withdrawals = db.get_swept_withdrawals(&tip, min_height).await.unwrap();
+        assert!(deposits.is_empty());
+        assert!(withdrawals.is_empty());
+    }
 
     testing::storage::drop_db(setup.db).await;
 }
@@ -339,20 +417,25 @@ enum Sweeps {
     Earlier,
     /// Two settlement sweeps, one after the other.
     Settlement,
+    /// An earlier kind of sweep that spends the output of a settlement
+    /// sweep, which the signers never make.
+    EarlierLast,
     /// A settlement sweep that a reorg replaced with one of an earlier
     /// kind.
     Reorged,
 }
 
-/// `sbtc-settlement` starts at the UTXO that the first confirmed settlement
-/// sweep spent. Until there is one, a sweep of an earlier kind can still
-/// spend that UTXO, so there is no `activate` call to make.
+/// With nothing left to complete, `sbtc-settlement` starts at the signers'
+/// confirmed UTXO, if a settlement sweep created it. Otherwise a sweep of an
+/// earlier kind can still spend the UTXO, so there is no `activate` call to
+/// make.
 #[test_case(Sweeps::None, false; "no sweeps")]
 #[test_case(Sweeps::Earlier, false; "earlier kind of sweep")]
 #[test_case(Sweeps::Settlement, true; "settlement sweeps")]
+#[test_case(Sweeps::EarlierLast, false; "earlier kind of sweep last")]
 #[test_case(Sweeps::Reorged, false; "reorged settlement sweep")]
 #[tokio::test]
-async fn activation_starts_at_the_first_settlement_sweeps_input(sweeps: Sweeps, activates: bool) {
+async fn activation_starts_at_a_settlement_sweeps_output(sweeps: Sweeps, activates: bool) {
     let signer_keys: [PublicKey; 3] = Faker.fake_with_rng(&mut get_rng());
     let setup = SettlementSetup::new(&signer_keys).await;
     let ctx = TestContext::builder()
@@ -371,6 +454,10 @@ async fn activation_starts_at_the_first_settlement_sweeps_input(sweeps: Sweeps, 
         Sweeps::Settlement => {
             setup.write_sweep(2, 4, setup.utxo, op_return(3, 35)).await;
             setup.write_sweep(3, 5, sweep, op_return(3, 80)).await;
+        }
+        Sweeps::EarlierLast => {
+            setup.write_sweep(2, 4, setup.utxo, op_return(3, 35)).await;
+            setup.write_sweep(3, 5, sweep, op_return(2, 41)).await;
         }
         Sweeps::Reorged => {
             setup.write_sweep(2, 4, setup.utxo, op_return(3, 35)).await;
@@ -394,12 +481,11 @@ async fn activation_starts_at_the_first_settlement_sweeps_input(sweeps: Sweeps, 
     let call = activate_call(&ctx, &tip.into()).await.unwrap();
     let expected = ActivateSettlement {
         utxo: SettlementUtxo {
-            outpoint: setup.utxo,
-            height: 1_u64.into(),
+            outpoint: OutPoint::new(Txid::from_byte_array([3; 32]), 0),
+            height: 5_u64.into(),
             amount: UTXO_AMOUNT,
         },
-        sweep_block_height: 4_u64.into(),
-        sweep_block_hash: setup.chain[4].block_hash,
+        utxo_block_hash: setup.chain[5].block_hash,
         deployer: ctx.config().signer.settlement_deployer(),
     };
     assert_eq!(call, activates.then_some(expected));
@@ -407,24 +493,163 @@ async fn activation_starts_at_the_first_settlement_sweeps_input(sweeps: Sweeps, 
     testing::storage::drop_db(setup.db).await;
 }
 
-/// The signers only sign `activate` once the original contracts have
-/// completed every request in earlier kinds of sweeps, going by the
-/// contracts rather than the database.
-#[test_case(false, false; "nothing completed")]
-#[test_case(true, false; "deposit completed")]
-#[test_case(false, true; "withdrawal completed")]
-#[test_case(true, true; "both completed")]
+/// `sbtc-settlement` starts after the last settlement sweep with every
+/// request up to there completed. Here there is a sweep of an earlier kind
+/// at height 2, and a settlement sweep at each height from 3 to 5. The
+/// deposits are completed in the sweeps below a height.
+#[test_case(2, None; "nothing completed")]
+#[test_case(3, None; "only the earlier kind of sweep completed")]
+#[test_case(4, Some(3); "first settlement sweep completed")]
+#[test_case(5, Some(4); "two settlement sweeps completed")]
+#[test_case(6, Some(5); "everything completed")]
 #[tokio::test]
-async fn activation_waits_for_completions(is_deposit_completed: bool, is_accepted: bool) {
+async fn activation_starts_after_the_last_completed_sweep(
+    first_incomplete: usize,
+    start_height: Option<usize>,
+) {
+    let signer_keys: [PublicKey; 3] = Faker.fake_with_rng(&mut get_rng());
+    let setup = SettlementSetup::new(&signer_keys).await;
+    let mut completed = Vec::new();
+    let mut prevout = setup.utxo;
+    for height in 2..=5 {
+        let byte = height as u8;
+        let script = if height == 2 {
+            op_return(2, 41)
+        } else {
+            op_return(3, 35)
+        };
+        setup.write_sweep(byte, height, prevout, script).await;
+        prevout = OutPoint::new(Txid::from_byte_array([byte; 32]), 0);
+        let deposit = setup.write_swept_requests(prevout.txid).await;
+        if height < first_incomplete {
+            completed.push(deposit);
+        }
+    }
+
+    let ctx = TestContext::builder()
+        .with_storage(setup.db.clone())
+        .with_mocked_clients()
+        .modify_settings(|settings| {
+            settings.signer.settlement = Some(settlement_config(3, None));
+        })
+        .build();
+    ctx.with_stacks_client(|client| {
+        client
+            .expect_is_deposit_completed()
+            .returning(move |_, outpoint| {
+                let is_completed = completed.contains(outpoint);
+                Box::pin(async move { Ok(is_completed) })
+            });
+        client
+            .expect_is_withdrawal_completed()
+            .returning(|_, _| Box::pin(async { Ok(true) }));
+    })
+    .await;
+
+    let chain_tip = setup.chain[5].clone().into();
+    let call = activate_call(&ctx, &chain_tip).await.unwrap();
+    let expected = start_height.map(|height| ActivateSettlement {
+        utxo: SettlementUtxo {
+            outpoint: OutPoint::new(Txid::from_byte_array([height as u8; 32]), 0),
+            height: (height as u64).into(),
+            amount: UTXO_AMOUNT,
+        },
+        utxo_block_hash: setup.chain[height].block_hash,
+        deployer: ctx.config().signer.settlement_deployer(),
+    });
+    assert_eq!(call, expected);
+
+    testing::storage::drop_db(setup.db).await;
+}
+
+/// The signers sign `activate` if it starts at most 10 Bitcoin blocks before
+/// the last sweep that would do. A later sweep with an open request would
+/// not, however far it is from the start.
+#[test_case(13, true, true; "10 blocks before a completed sweep")]
+#[test_case(14, true, false; "11 blocks before a completed sweep")]
+#[test_case(14, false, true; "11 blocks before an open sweep")]
+#[tokio::test]
+async fn activation_starts_near_the_last_completed_sweep(
+    later_height: usize,
+    is_completed: bool,
+    is_signed: bool,
+) {
+    let signer_keys: [PublicKey; 3] = Faker.fake_with_rng(&mut get_rng());
+    let setup = SettlementSetup::with_tip_height(&signer_keys, 14).await;
+    let start = OutPoint::new(Txid::from_byte_array([2; 32]), 0);
+    setup.write_sweep(2, 3, setup.utxo, op_return(3, 35)).await;
+    setup
+        .write_sweep(3, later_height, start, op_return(3, 35))
+        .await;
+    setup
+        .write_swept_requests(Txid::from_byte_array([3; 32]))
+        .await;
+
+    let ctx = TestContext::builder()
+        .with_storage(setup.db.clone())
+        .with_mocked_clients()
+        .modify_settings(|settings| {
+            settings.signer.settlement = Some(settlement_config(3, None));
+        })
+        .build();
+    ctx.state().set_settlement_contracts_deployed();
+    ctx.with_stacks_client(|client| {
+        client
+            .expect_get_settlement_signers_utxo()
+            .returning(|_| Box::pin(async { Ok(None) }));
+        client
+            .expect_is_deposit_completed()
+            .returning(move |_, _| Box::pin(async move { Ok(is_completed) }));
+        client
+            .expect_is_withdrawal_completed()
+            .returning(move |_, _| Box::pin(async move { Ok(is_completed) }));
+    })
+    .await;
+
+    let call = ActivateSettlement {
+        utxo: SettlementUtxo {
+            outpoint: start,
+            height: 3_u64.into(),
+            amount: UTXO_AMOUNT,
+        },
+        utxo_block_hash: setup.chain[3].block_hash,
+        deployer: ctx.config().signer.settlement_deployer(),
+    };
+    let req_ctx = setup.req_ctx(&signer_keys, &ctx.config().signer.deployer);
+    let result = call.validate(&ctx, &req_ctx).await;
+    if is_signed {
+        result.unwrap();
+    } else {
+        assert!(matches!(result, Err(Error::ActivationTooEarly(11))));
+    }
+
+    testing::storage::drop_db(setup.db).await;
+}
+
+/// The signers only sign `activate` once the original contracts have
+/// completed every request in the sweeps up to its UTXO, going by the
+/// contracts rather than the database. The requests here are in an earlier
+/// kind of sweep, or in the settlement sweep that created the UTXO.
+#[test_case(2, false, false; "nothing completed")]
+#[test_case(2, true, false; "deposit completed")]
+#[test_case(2, false, true; "withdrawal completed")]
+#[test_case(2, true, true; "both completed")]
+#[test_case(3, false, false; "nothing completed in a settlement sweep")]
+#[test_case(3, true, true; "both completed in a settlement sweep")]
+#[tokio::test]
+async fn activation_waits_for_completions(
+    sweep: u8,
+    is_deposit_completed: bool,
+    is_accepted: bool,
+) {
     let signer_keys: [PublicKey; 3] = Faker.fake_with_rng(&mut get_rng());
     let setup = SettlementSetup::new(&signer_keys).await;
     setup.write_sweep(2, 2, setup.utxo, op_return(2, 41)).await;
-    let sweep = Txid::from_byte_array([2; 32]);
-    setup.write_swept_requests(sweep).await;
-    // The first settlement sweep spends the signers' UTXO that this one
-    // created.
-    let utxo = OutPoint::new(sweep, 0);
-    setup.write_sweep(3, 4, utxo, op_return(3, 35)).await;
+    let prevout = OutPoint::new(Txid::from_byte_array([2; 32]), 0);
+    setup.write_sweep(3, 4, prevout, op_return(3, 35)).await;
+    setup
+        .write_swept_requests(Txid::from_byte_array([sweep; 32]))
+        .await;
 
     let ctx = TestContext::builder()
         .with_storage(setup.db.clone())
@@ -448,12 +673,11 @@ async fn activation_waits_for_completions(is_deposit_completed: bool, is_accepte
 
     let call = ActivateSettlement {
         utxo: SettlementUtxo {
-            outpoint: utxo,
-            height: 2_u64.into(),
+            outpoint: OutPoint::new(Txid::from_byte_array([3; 32]), 0),
+            height: 4_u64.into(),
             amount: UTXO_AMOUNT,
         },
-        sweep_block_height: 4_u64.into(),
-        sweep_block_hash: setup.chain[4].block_hash,
+        utxo_block_hash: setup.chain[4].block_hash,
         deployer: ctx.config().signer.settlement_deployer(),
     };
     let req_ctx = setup.req_ctx(&signer_keys, &ctx.config().signer.deployer);
@@ -465,15 +689,16 @@ async fn activation_waits_for_completions(is_deposit_completed: bool, is_accepte
     if is_deposit_completed && is_accepted {
         result.unwrap();
     } else {
-        let Err(Error::SweptRequestsNotCompleted { deposits, withdrawals }) = result else {
+        let Err(Error::SweptRequestsNotCompleted(height)) = result else {
             panic!("expected activation to wait, got {result:?}");
         };
-        assert_eq!(deposits, usize::from(!is_deposit_completed));
-        assert_eq!(withdrawals, usize::from(!is_accepted));
+        // The first sweep confirmed at height 2, and the second at height 4.
+        let expected_height = if sweep == 2 { 2_u64 } else { 4 };
+        assert_eq!(height, expected_height.into());
     }
 
-    // Nor do they sign a call with another UTXO, or another block for the
-    // sweep, as after a reorg.
+    // Nor do they sign a call with another UTXO, or another block for it, as
+    // after a reorg.
     let other_utxo = SettlementUtxo {
         outpoint: setup.utxo,
         ..call.utxo
@@ -484,11 +709,7 @@ async fn activation_waits_for_completions(is_deposit_completed: bool, is_accepte
             ..call.clone()
         },
         ActivateSettlement {
-            sweep_block_hash: setup.chain[3].block_hash,
-            ..call.clone()
-        },
-        ActivateSettlement {
-            sweep_block_height: 3_u64.into(),
+            utxo_block_hash: setup.chain[3].block_hash,
             ..call.clone()
         },
     ];
@@ -520,9 +741,8 @@ struct Tenure {
     first_rejection: Option<&'static str>,
     /// Whether a Bitcoin block arrives right after the first transaction.
     has_new_block: bool,
-    /// How often the original contract says that a deposit is not completed
-    /// before it is.
-    num_incomplete_polls: usize,
+    /// The swept deposit that is not completed, if there is one.
+    open_deposit: Option<OutPoint>,
     /// The withdrawal requests that the original contract says are
     /// completed.
     completed_withdrawals: Vec<u64>,
@@ -577,7 +797,6 @@ async fn run_tenure(
         .await;
 
     let mut first_rejection = tenure.first_rejection;
-    let num_polls = AtomicUsize::new(0);
     let submit_ctx = ctx.clone();
     let new_tip = setup.chain.last().unwrap().new_child().into();
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<StacksTransaction>();
@@ -603,11 +822,12 @@ async fn run_tenure(
         client
             .expect_get_settlement_signers_utxo()
             .returning(|_| Box::pin(async { Ok(None) }));
-        client.expect_is_deposit_completed().returning(move |_, _| {
-            let num_polls = num_polls.fetch_add(1, Ordering::Relaxed);
-            let is_completed = num_polls >= tenure.num_incomplete_polls;
-            Box::pin(async move { Ok(is_completed) })
-        });
+        client
+            .expect_is_deposit_completed()
+            .returning(move |_, outpoint| {
+                let is_completed = tenure.open_deposit != Some(*outpoint);
+                Box::pin(async move { Ok(is_completed) })
+            });
         client
             .expect_is_withdrawal_completed()
             .returning(move |_, request_id| {
@@ -784,11 +1004,13 @@ fn sweep_tx_info(tx: &Transaction, deposits: &[TxOut]) -> BitcoinTxInfo {
 
 /// The coordinator deploys the settlement contracts before the activation
 /// height. From that height it activates them, once they are deployed and
-/// a settlement sweep has confirmed.
+/// a settlement sweep has confirmed, which can be long before that height.
 #[test_case(false, 6, None, 4; "deploys before the activation height")]
 #[test_case(false, 5, None, 4; "deploys at the activation height")]
 #[test_case(true, 6, None, 0; "waits for the activation height")]
 #[test_case(true, 4, None, 0; "waits for a settlement sweep")]
+#[test_case(true, 6, Some(5), 0; "waits for the activation height after a settlement sweep")]
+#[test_case(true, 5, Some(3), 1; "activates after an earlier settlement sweep")]
 #[test_case(true, 4, Some(5), 1; "activates after a settlement sweep")]
 #[tokio::test]
 async fn coordinator_prepares_settlement(
@@ -817,17 +1039,15 @@ async fn coordinator_prepares_settlement(
             assert_eq!(&call.address, wallet.address());
             assert_eq!(call.contract_name.as_str(), "sbtc-settlement");
             assert_eq!(call.function_name.as_str(), "activate");
+            let block = &setup.chain[sweep_height.unwrap()];
             let expected = SettlementUtxo {
-                outpoint: setup.utxo,
-                height: 1_u64.into(),
+                outpoint: OutPoint::new(Txid::from_byte_array([2; 32]), 0),
+                height: block.block_height,
                 amount: UTXO_AMOUNT,
             };
-            let sweep_height = sweep_height.unwrap();
-            let block_hash = setup.chain[sweep_height].block_hash;
-            let block_hash = block_hash.to_le_bytes().to_vec();
+            let block_hash = block.block_hash.to_le_bytes().to_vec();
             let expected_args = vec![
                 expected.as_clarity_value(),
-                ClarityValue::UInt(sweep_height as u128),
                 ClarityValue::buff_from(block_hash).unwrap(),
             ];
             assert_eq!(call.function_args, expected_args);
@@ -905,16 +1125,14 @@ async fn coordinator_settles_every_sweep(
     testing::storage::drop_db(setup.db).await;
 }
 
-/// The coordinator activates the settlement contracts in the tenure where
-/// the original contract completes the last request, which it waits for.
+/// The coordinator activates the settlement contracts while a deposit in the
+/// last sweep is not completed. They start after the sweep before it.
 #[tokio::test]
-async fn coordinator_waits_for_completions() {
+async fn coordinator_activates_before_an_open_deposit() {
     let (signer_info, setup) = setup_signers().await;
-    setup.write_sweep(2, 1, setup.utxo, op_return(2, 41)).await;
-    let sweep = Txid::from_byte_array([2; 32]);
-    setup.write_swept_requests(sweep).await;
-    let prevout = OutPoint::new(sweep, 0);
-    setup.write_sweep(3, 5, prevout, op_return(3, 35)).await;
+    setup.write_sweep(2, 3, setup.utxo, op_return(3, 35)).await;
+    let start = Txid::from_byte_array([2; 32]);
+    setup.write_swept_requests(start).await;
     let (tip, stacks_tip) = (setup.tip(), setup.stacks_block.block_hash);
     let withdrawals = setup
         .db
@@ -922,13 +1140,20 @@ async fn coordinator_waits_for_completions() {
         .await
         .unwrap();
 
+    // We have no request for this deposit, so the coordinator does not try
+    // to mint it through the original contract first.
+    let prevout = OutPoint::new(start, 0);
+    setup.write_sweep(3, 5, prevout, op_return(3, 35)).await;
+    let open_deposit = OutPoint::new(Txid::from_byte_array([9; 32]), 1);
+    let sweep = Txid::from_byte_array([3; 32]);
+    setup
+        .write_input(sweep, open_deposit, TxPrevoutType::Deposit)
+        .await;
+
     let tenure = Tenure {
         is_deployed: true,
         activation_height: 5,
-        // The coordinator asks once before it tries to mint, which fails
-        // because Bitcoin Core does not know this sweep, and then twice
-        // while it waits.
-        num_incomplete_polls: 3,
+        open_deposit: Some(open_deposit),
         completed_withdrawals: withdrawals.iter().map(|req| req.request_id).collect(),
         ..Tenure::default()
     };
@@ -941,6 +1166,12 @@ async fn coordinator_waits_for_completions() {
         panic!("expected a contract call");
     };
     assert_eq!(call.function_name.as_str(), "activate");
+    let expected = SettlementUtxo {
+        outpoint: prevout,
+        height: 3_u64.into(),
+        amount: UTXO_AMOUNT,
+    };
+    assert_eq!(call.function_args[0], expected.as_clarity_value());
 
     testing::storage::drop_db(setup.db).await;
 }

@@ -493,8 +493,7 @@ pub trait DbRead {
     /// request.
     ///
     /// These requests only require a `complete-deposit` contract call
-    /// before they are considered fulfilled. Requests in settlement sweeps
-    /// are left out, since `sbtc-settlement` settles them.
+    /// before they are considered fulfilled.
     fn get_swept_deposit_requests(
         &self,
         bitcoin_chain_tip: &model::BitcoinBlockHash,
@@ -507,8 +506,7 @@ pub trait DbRead {
     /// request.
     ///
     /// These requests only require a `accept-withdrawal-request` contract
-    /// call before they are considered fulfilled. Requests in settlement
-    /// sweeps are left out, since `sbtc-settlement` settles them.
+    /// call before they are considered fulfilled.
     fn get_swept_withdrawal_requests(
         &self,
         bitcoin_chain_tip: &model::BitcoinBlockHash,
@@ -541,14 +539,41 @@ pub trait DbRead {
         prevout: &bitcoin::OutPoint,
     ) -> impl Future<Output = Result<Option<model::BitcoinTxRef>, Error>> + Send;
 
-    /// Return the first settlement sweep on the canonical chain and the
-    /// signers' UTXO it spent, or `None` if there is no such sweep confirmed
-    /// at or above `min_height`.
-    fn get_first_settlement_sweep(
+    /// Return the last settlement sweep on the canonical chain confirmed at
+    /// or above `min_height` and at or below `max_height`, or `None` if there
+    /// is none.
+    ///
+    /// The last one is the one whose signers' UTXO no sweep in that range
+    /// spends. This is also `None` if that is not a settlement sweep.
+    fn get_last_settlement_sweep(
         &self,
         chain_tip: &model::BitcoinBlockHash,
         min_height: BitcoinBlockHeight,
-    ) -> impl Future<Output = Result<Option<model::FirstSettlementSweep>, Error>> + Send;
+        max_height: BitcoinBlockHeight,
+    ) -> impl Future<Output = Result<Option<model::SettlementSweep>, Error>> + Send;
+
+    /// Return every deposit in a sweep on the canonical chain confirmed at
+    /// or above `min_height`, whether or not it is completed.
+    ///
+    /// This goes by the inputs of the sweeps, so it includes deposits that
+    /// we do not have a request for.
+    fn get_swept_deposits(
+        &self,
+        chain_tip: &model::BitcoinBlockHash,
+        min_height: BitcoinBlockHeight,
+    ) -> impl Future<Output = Result<Vec<model::SweptDeposit>, Error>> + Send;
+
+    /// Return every withdrawal request paid by a sweep on the canonical
+    /// chain confirmed at or above `min_height`, whether or not it is
+    /// completed.
+    ///
+    /// This goes by the IDs in the `OP_RETURN` of the sweeps, so it includes
+    /// withdrawals that we do not have a request for.
+    fn get_swept_withdrawals(
+        &self,
+        chain_tip: &model::BitcoinBlockHash,
+        min_height: BitcoinBlockHeight,
+    ) -> impl Future<Output = Result<Vec<model::SweptWithdrawal>, Error>> + Send;
 }
 
 /// Represents the ability to write data to the signer storage.

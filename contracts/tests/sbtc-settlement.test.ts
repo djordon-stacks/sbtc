@@ -212,7 +212,7 @@ function activate(height = BigInt(simnet.burnBlockHeight)) {
     height,
     amount: initialAmount,
   };
-  txOk(settlement.activate(utxo, height, burnHashAt(height)), deployer);
+  txOk(settlement.activate(utxo, burnHashAt(height)), deployer);
   return utxo;
 }
 
@@ -299,12 +299,10 @@ function lockedBalance(who: string) {
 
 describe("activate", () => {
   const utxo = { txid: randomBytes(32), vout: 3n, height: 7n, amount: 5n };
-  /** The height of the block that confirmed the first settlement sweep */
-  const sweepHeight = 9n;
   let burnHash: Uint8Array;
   beforeEach(() => {
     simnet.mineEmptyBurnBlocks(10);
-    burnHash = burnHashAt(sweepHeight);
+    burnHash = burnHashAt(utxo.height);
   });
   const originalHolders = [
     signers.identifier,
@@ -318,9 +316,9 @@ describe("activate", () => {
   ];
 
   test("only the signer principal can activate", () => {
-    expect(
-      txErr(settlement.activate(utxo, sweepHeight, burnHash), alice).value,
-    ).toEqual(errors.signers.ERR_INVALID_CALLER);
+    expect(txErr(settlement.activate(utxo, burnHash), alice).value).toEqual(
+      errors.signers.ERR_INVALID_CALLER,
+    );
     expect(rov(settlement.getSignersUtxo())).toBeNull();
     expect(roleHolders()).toEqual(originalHolders);
   });
@@ -328,7 +326,7 @@ describe("activate", () => {
   test("stores the UTXO and takes every role", () => {
     expect(rov(settlement.isActive())).toBe(false);
     expect(roleHolders()).toEqual(originalHolders);
-    txOk(settlement.activate(utxo, sweepHeight, burnHash), deployer);
+    txOk(settlement.activate(utxo, burnHash), deployer);
     expect(signersUtxo()).toEqual(utxo);
     // Nothing expires before a sweep settles
     expect(rov(settlement.getExpiryHeight())).toEqual(0n);
@@ -337,27 +335,24 @@ describe("activate", () => {
   });
 
   test("happens once", () => {
-    txOk(settlement.activate(utxo, sweepHeight, burnHash), deployer);
+    txOk(settlement.activate(utxo, burnHash), deployer);
     expect(
-      txErr(
-        settlement.activate({ ...utxo, vout: 4n }, sweepHeight, burnHash),
-        deployer,
-      ).value,
+      txErr(settlement.activate({ ...utxo, vout: 4n }, burnHash), deployer)
+        .value,
     ).toEqual(errors.settlement.ERR_ALREADY_ACTIVATED);
     expect(signersUtxo()).toEqual(utxo);
   });
 
-  test("takes only the block at the first settlement sweep's height", () => {
+  test("takes only the hash of the UTXO's block", () => {
     const future = BigInt(simnet.burnBlockHeight + 10);
     for (const [height, hash] of [
-      // A reorg of the sweep's block, which leaves the UTXO's block
-      [sweepHeight, randomBytes(32)],
-      [8n, burnHash],
-      [utxo.height, burnHash],
+      // A reorg of the UTXO's block
+      [utxo.height, randomBytes(32)],
+      [utxo.height + 1n, burnHash],
       [future, burnHash],
     ] as const) {
       expect(
-        txErr(settlement.activate(utxo, height, hash), deployer).value,
+        txErr(settlement.activate({ ...utxo, height }, hash), deployer).value,
       ).toEqual(errors.settlement.ERR_SWEEP_BLOCK);
     }
     expect(rov(settlement.getSignersUtxo())).toBeNull();
@@ -380,6 +375,9 @@ describe("activate", () => {
     const { burnHeight, burnHash } = getCurrentBurnInfo();
     const orphanedHash = randomBytes(32);
     const sweepTxid = randomBytes(32);
+    // The sweep creates the signers' UTXO, and pays both requests.
+    const height = BigInt(burnHeight);
+    const sweepUtxo = { ...utxo, txid: sweepTxid, vout: 0n, height };
     const complete = (burnHash: Uint8Array) =>
       deposit.completeDepositWrapper({
         txid: utxo.txid,
@@ -405,16 +403,13 @@ describe("activate", () => {
     txErr(complete(orphanedHash), deployer);
     txErr(accept(orphanedHash), deployer);
     expect(
-      txErr(
-        settlement.activate(utxo, BigInt(burnHeight), orphanedHash),
-        deployer,
-      ).value,
+      txErr(settlement.activate(sweepUtxo, orphanedHash), deployer).value,
     ).toEqual(errors.settlement.ERR_SWEEP_BLOCK);
 
     // So the signers can still complete the requests on the new fork.
     txOk(complete(burnHash), deployer);
     txOk(accept(burnHash), deployer);
-    txOk(settlement.activate(utxo, BigInt(burnHeight), burnHash), deployer);
+    txOk(settlement.activate(sweepUtxo, burnHash), deployer);
     expect(roleHolders()).toEqual(settlementHolders);
   });
 
@@ -427,9 +422,9 @@ describe("activate", () => {
       ),
       deployer,
     );
-    expect(
-      txErr(settlement.activate(utxo, sweepHeight, burnHash), deployer).value,
-    ).toEqual(errors.registry.ERR_UNAUTHORIZED);
+    expect(txErr(settlement.activate(utxo, burnHash), deployer).value).toEqual(
+      errors.registry.ERR_UNAUTHORIZED,
+    );
     expect(rov(settlement.getSignersUtxo())).toBeNull();
     expect(roleHolders()).toEqual([
       settlement.identifier,
@@ -926,6 +921,72 @@ describe("settling a sweep", () => {
     expect(rov(registry.getCompletedDeposit(done.txid, 0n))?.sweepTxid).toEqual(
       txidOf(firstSweep),
     );
+  });
+
+  test("finishes a sweep that the original contracts partly completed", () => {
+    // Both the deposits and the withdrawals are in one sweep, which
+    // confirmed before activation. The original contracts completed the
+    // first of each.
+    const deposits = [newDeposit(5_000n, bob), newDeposit(7_000n, charlie)];
+    const withdrawals: bigint[] = [];
+    const utxo = setup({
+      funded: 100_000n,
+      beforeHandoff: () => {
+        withdrawals.push(requestBeforeHandoff().id, requestBeforeHandoff().id);
+        const { burnHeight, burnHash } = getCurrentBurnInfo();
+        const sweepTxid = randomBytes(32);
+        txOk(
+          deposit.completeDepositWrapper({
+            txid: deposits[0].txid,
+            voutIndex: deposits[0].voutIndex,
+            amount: deposits[0].amount,
+            recipient: deposits[0].recipient,
+            burnHash,
+            burnHeight,
+            sweepTxid,
+          }),
+          deployer,
+        );
+        txOk(
+          withdrawal.acceptWithdrawalRequest({
+            requestId: withdrawals[0],
+            bitcoinTxid: randomBytes(32),
+            signerBitmap: 0n,
+            outputIndex: 2n,
+            fee: 1_000n,
+            burnHash,
+            burnHeight,
+            sweepTxid,
+          }),
+          deployer,
+        );
+      },
+    });
+    expect(balance(alice)).toEqual(78_000n);
+    expect(lockedBalance(alice)).toEqual(11_000n);
+
+    const data = newSettlement({ deposits, withdrawals });
+    const output = { value: 10_000n, script: aliceScript };
+    const sweep = buildSweep(utxo, data, [output, output]);
+    // The sweep confirms after the block with the withdrawal requests.
+    const receipt = settleSweep(sweep, data, simnet.burnBlockHeight + 1);
+    expect(receipt.value).toEqual(true);
+    expect(results(receipt.events, "settle-deposit")).toEqual([
+      errors.settlementDeposit.ERR_DEPOSIT_REPLAY,
+      "ok",
+    ]);
+    expect(results(receipt.events, "settle-withdrawal")).toEqual([
+      errors.settlementWithdrawal.ERR_ALREADY_PROCESSED,
+      "ok",
+    ]);
+
+    // Each request is completed once. The sweep paid no fee, so the second
+    // withdrawal gets its whole max fee back.
+    expect(balance(bob)).toEqual(5_000n);
+    expect(balance(charlie)).toEqual(7_000n);
+    expect(balance(alice)).toEqual(79_000n);
+    expect(lockedBalance(alice)).toEqual(0n);
+    expect(signersUtxo().txid).toEqual(txidOf(sweep));
   });
 
   test("skips a deposit that its input does not spend", () => {

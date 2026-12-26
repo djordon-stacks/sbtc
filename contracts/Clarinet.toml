@@ -7,8 +7,8 @@ cache_dir = './.cache'
 requirements = []
 [contracts.sbtc-bitcoin]
 path = 'contracts/sbtc-bitcoin.clar'
-clarity_version = 6
-epoch = 4.0
+clarity_version = 7
+epoch = 4.1
 
 [contracts.sbtc-bootstrap-signers]
 path = 'contracts/sbtc-bootstrap-signers.clar'
@@ -32,18 +32,18 @@ epoch = 3.0
 
 [contracts.sbtc-settlement]
 path = 'contracts/sbtc-settlement.clar'
-clarity_version = 6
-epoch = 4.0
+clarity_version = 7
+epoch = 4.1
 
 [contracts.sbtc-settlement-deposit]
 path = 'contracts/sbtc-settlement-deposit.clar'
-clarity_version = 6
-epoch = 4.0
+clarity_version = 7
+epoch = 4.1
 
 [contracts.sbtc-settlement-withdrawal]
 path = 'contracts/sbtc-settlement-withdrawal.clar'
-clarity_version = 6
-epoch = 4.0
+clarity_version = 7
+epoch = 4.1
 
 [contracts.sbtc-token]
 path = 'contracts/sbtc-token.clar'

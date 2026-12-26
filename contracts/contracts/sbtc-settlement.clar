@@ -39,7 +39,7 @@
 (define-constant ERR_SIGNER_KEYS (err u708))
 ;; `activate` was already called
 (define-constant ERR_ALREADY_ACTIVATED (err u709))
-;; The Bitcoin block given to `activate` is not the one at the given height
+;; The hash given to `activate` is not that of the block at the UTXO's height
 (define-constant ERR_SWEEP_BLOCK (err u710))
 
 ;; protocol contract types
@@ -324,16 +324,10 @@
 	)
 )
 
-;; Start settling from `utxo`, the signers' UTXO that the first settlement
-;; sweep spends, and take over the protocol: the deposit and withdrawal
-;; roles move to their settlement contracts, and the governance role to this
+;; Start settling from `utxo`, a signers' UTXO, and take over the
+;; protocol: the deposit, withdrawal and governance roles move to
+;; `sbtc-settlement-deposit`, `sbtc-settlement-withdrawal` and this
 ;; contract.
-;;
-;; `burn-hash` is the hash of the burn block at `sweep-height`, the one that
-;; confirmed the first settlement sweep. A sweep of an earlier version can
-;; spend the same UTXO, and nothing could complete its requests after this
-;; call. If a reorg replaces the settlement sweep with one, the hash no
-;; longer matches and this call fails on the new fork.
 ;;
 ;; Only the registry's signer principal can call this, and only once, while
 ;; sbtc-bootstrap-signers holds the governance role. It happens in one call
@@ -341,12 +335,11 @@
 ;; contracts hold every role.
 (define-public (activate
 		(utxo { txid: (buff 32), vout: uint, height: uint, amount: uint })
-		(sweep-height uint)
 		(burn-hash (buff 32))
 	)
 	(begin
 		(asserts! (is-none (var-get signers-utxo)) ERR_ALREADY_ACTIVATED)
-		(asserts! (is-eq (some burn-hash) (get-burn-block-info? header-hash sweep-height)) ERR_SWEEP_BLOCK)
+		(asserts! (is-eq (some burn-hash) (get-burn-block-info? header-hash (get height utxo))) ERR_SWEEP_BLOCK)
 		;; These also check that tx-sender is the signer principal.
 		(try! (contract-call? .sbtc-bootstrap-signers update-protocol-contract-wrapper
 			DEPOSIT_ROLE .sbtc-settlement-deposit))

@@ -467,55 +467,82 @@ moves away, `settle` fails until a successor takes over.
 ```clarity
 (define-public (activate
     (utxo { txid: (buff 32), vout: uint, height: uint, amount: uint })
-    (sweep-height uint)
     (burn-hash (buff 32))))
 ```
 
 `activate` moves the deposit, withdrawal and governance roles to the
-settlement contracts, and starts `sbtc-settlement` at the signers' UTXO
-that the first settlement sweep spent, with its confirmation height and
-amount. Only the registry's current signer principal, as `tx-sender`, can
-call it, and only once.
-
-`sweep-height` and `burn-hash` are the height and hash of the Bitcoin
-block that confirmed the first settlement sweep. `activate` fails with
-`u710` if the block at that height has another hash. A Bitcoin reorg can
-orphan sweeps after `activate`, and Stacks nodes then replay the
-completions and `activate` on the new fork. Two things can go wrong there:
-
-- The completions of earlier sweeps fail, since they name the orphaned
-  blocks.
-- An earlier kind of sweep confirms instead of the first settlement sweep.
-
-The original contracts need their roles to complete those requests. Both
-cases change the first settlement sweep's block, since every earlier sweep
-confirms no later than it does. So `activate` fails too, and the original
-contracts keep the roles.
+settlement contracts, and starts `sbtc-settlement` at a confirmed signers'
+UTXO, with its confirmation height and amount. Only the registry's current
+signer principal, as `tx-sender`, can call it, and only once.
 
 The registry has one holder for each role, so the original contracts
-cannot mint a deposit or accept a withdrawal after `activate`. The signers
-move over in this order:
+cannot mint a deposit or accept a withdrawal after `activate`, and
+`sbtc-settlement` can only settle settlement sweeps. The signers move over
+in this order, with two heights from `[signer.settlement]`:
 
 1. They deploy the contracts as soon as `[signer.settlement]` is
    configured. The coordinator tries in every Bitcoin block until all of
    them are deployed.
-2. From `activation_height`, if the contracts are deployed, every new
-   sweep is a settlement sweep, with version 3 in its `OP_RETURN`.
-3. Sweeps with an earlier version are completed through the original
-   contracts, at any Bitcoin height.
-4. The coordinator calls `activate` in the first Bitcoin block where a
-   settlement sweep has confirmed and the original contracts have
-   completed every request in earlier sweeps. This can be the same block
-   that completes the last request.
-5. In every Bitcoin block after that, the coordinator calls `settle` for
-   each confirmed settlement sweep that is not settled, in chain order and
-   up to 25 at a time. Sweeps that confirm before `activate` wait for it.
+2. From `sweep_height`, every new sweep is a settlement sweep, with version
+   3 in its `OP_RETURN`. The original contracts complete them like any
+   other sweep.
+3. From `activation_height`, the coordinator calls `activate`. It starts
+   after the last settlement sweep for which the original contracts have
+   completed every request up to there. It tries in every Bitcoin block
+   until there is one and the call confirms.
+4. In every Bitcoin block after that, the coordinator calls `settle` for
+   each confirmed sweep that is not settled, in chain order and up to 25 at
+   a time.
 
-Until a settlement sweep confirms, an earlier sweep can still confirm in
-its place, even one that was replaced in the mempool. After that it
-cannot, since the two spend the same signers' UTXO. The original contracts
-handle requests until then, so without any requests to sweep they just
-keep the roles for longer.
+Sweeps never pause for this, and `activate` does not wait for the newest
+ones. When it confirms, the original contracts may have completed some of
+the requests in the sweeps after its UTXO. `settle` skips those and
+completes the rest. Only a request in a sweep of an earlier kind, or in the
+first settlement sweep, holds up `activate`. The original contracts keep
+the roles until it is completed.
+
+### Sweeps that can still confirm
+
+A signed sweep can confirm until its inputs are spent, even after it was
+replaced in the mempool. No contract could complete a sweep of an earlier
+kind that confirms after `activate`. None can, because a settlement sweep
+created the UTXO that `activate` starts from. Bitcoin only confirms a
+settlement sweep above its locktime, which is at or above `sweep_height`,
+so the signers only make settlement sweeps by the time they can spend its
+output.
+
+### What the signers check
+
+Every signer checks the completions before it signs `activate`. It takes
+the requests from the inputs and outputs of the confirmed sweeps, so it
+also finds the ones that it never got itself, and asks the registry which
+are completed. Deposits to a contract name over 40 bytes are left out,
+since no contract can mint them.
+
+The check covers the sweeps from `context_window` blocks before
+`sweep_height`. The coordinator only completes requests in the last
+`context_window` blocks, 1,000 by default. To complete an older one, the
+signers have to raise that setting. The check does not find a request in a
+sweep before that range that was never completed. Look for those before
+setting the heights.
+
+`settle` goes through the sweeps in order, so starting far back would keep
+new requests waiting. Each signer refuses a call whose UTXO is more than 10
+Bitcoin blocks below the last one that would do.
+
+### Bitcoin reorgs
+
+`burn-hash` is the hash of the Bitcoin block at the UTXO's `height`, which
+confirmed the sweep that created it. `activate` fails with `u710` if the
+block at that height has another hash.
+
+A Bitcoin reorg can orphan sweeps after `activate`, and Stacks nodes then
+replay the completions and `activate` on the new fork. If the reorg moved a
+sweep up to and including the one that created the UTXO, its completions
+fail, since they name the orphaned block, and the original contracts need
+their roles to complete it again. Such a reorg also changes the hash of the
+UTXO's block. So `activate` fails too, and the original contracts keep the
+roles.
 
 ## Recovering the signers' UTXO
 

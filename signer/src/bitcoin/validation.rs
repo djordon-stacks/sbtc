@@ -7,7 +7,6 @@ use bitcoin::Amount;
 use bitcoin::OutPoint;
 use bitcoin::ScriptBuf;
 use bitcoin::XOnlyPublicKey;
-use bitcoin::absolute;
 use bitcoin::relative::LockTime;
 use bitvec::array::BitArray;
 
@@ -17,19 +16,17 @@ use crate::DEPOSIT_LOCKTIME_BLOCK_BUFFER;
 use crate::MAX_DEPOSITS_PER_BITCOIN_PACKAGE;
 use crate::MAX_MEMPOOL_PACKAGE_TX_COUNT;
 use crate::WITHDRAWAL_BLOCKS_EXPIRY;
-use crate::bitcoin::op_return::OpReturnVersion;
 use crate::bitcoin::rpc::assess_mempool_sweep_transaction_fees;
 use crate::bitcoin::utxo::BitcoinSignerSet;
 use crate::bitcoin::utxo::DepositSigningKey;
 use crate::bitcoin::utxo::FeeAssessment;
 use crate::bitcoin::utxo::SignerBtcState;
-use crate::bitcoin::utxo::settlement_lock_time;
+use crate::bitcoin::utxo::sweep_lock_time;
 use crate::context::Context;
 use crate::context::SbtcLimits;
 use crate::error::Error;
 use crate::keys::PublicKey;
 use crate::message::BitcoinPreSignRequest;
-use crate::stacks::settlement::makes_settlement_sweeps;
 use crate::storage::DbRead as _;
 use crate::storage::model::BitcoinBlockHash;
 use crate::storage::model::BitcoinBlockHeight;
@@ -348,8 +345,11 @@ impl BitcoinPreSignRequest {
     {
         // Let's do basic validation of the request object itself.
         self.pre_validation()?;
-        let is_settlement = makes_settlement_sweeps(ctx, btc_ctx.chain_tip_height);
-        if is_settlement {
+        let op_return_version = ctx
+            .config()
+            .signer
+            .op_return_version(btc_ctx.chain_tip_height);
+        if op_return_version.commits_to_settlement() {
             self.settlement_pre_validation()?;
         }
         let db = ctx.get_storage();
@@ -369,16 +369,7 @@ impl BitcoinPreSignRequest {
         let last_fees =
             assess_mempool_sweep_transaction_fees(&bitcoin_client, &signer_utxo).await?;
 
-        let (op_return_version, lock_time) = if is_settlement {
-            let lock_time = settlement_lock_time(btc_ctx.chain_tip_height)?;
-            (OpReturnVersion::V3, lock_time)
-        } else {
-            let op_return_version = ctx
-                .config()
-                .signer
-                .op_return_version(btc_ctx.chain_tip_height);
-            (op_return_version, absolute::LockTime::ZERO)
-        };
+        let lock_time = sweep_lock_time(op_return_version, btc_ctx.chain_tip_height)?;
         let output_key_set = btc_ctx.signer_set.output_key_set();
         let mut signer_state = SignerBtcState {
             fee_rate: self.fee_rate,

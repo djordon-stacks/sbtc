@@ -421,8 +421,8 @@ pub struct SignerBtcState {
     /// Two byte prefix for BTC transactions that are related to the Stacks
     /// blockchain.
     pub magic_bytes: [u8; 2],
-    /// The locktime of every sweep in the package, which is
-    /// [`settlement_lock_time`] for settlement sweeps and zero otherwise.
+    /// The locktime of every sweep in the package. See
+    /// [`sweep_lock_time`].
     pub lock_time: LockTime,
 }
 
@@ -440,8 +440,9 @@ impl SignerBtcState {
     }
 }
 
-/// Return the locktime of the settlement sweeps that the signers sign when
-/// their chain tip is at `chain_tip_height`, which is that height.
+/// Return the locktime of the sweeps of this version that the signers sign
+/// when their chain tip is at `chain_tip_height`. It is that height for a
+/// settlement sweep, and zero for the others.
 ///
 /// `sbtc-settlement` rejects a withdrawal request only once it has settled
 /// a sweep with a locktime after the request's deadline. No later sweep
@@ -461,7 +462,13 @@ impl SignerBtcState {
 ///
 /// Bitcoin ignores the locktime of a transaction if all of its inputs have
 /// the maximum sequence number. The inputs of our sweeps have zero.
-pub fn settlement_lock_time(chain_tip_height: BitcoinBlockHeight) -> Result<LockTime, Error> {
+pub fn sweep_lock_time(
+    version: OpReturnVersion,
+    chain_tip_height: BitcoinBlockHeight,
+) -> Result<LockTime, Error> {
+    if !version.commits_to_settlement() {
+        return Ok(LockTime::ZERO);
+    }
     u32::try_from(*chain_tip_height)
         .ok()
         .and_then(|height| LockTime::from_height(height).ok())
@@ -4242,7 +4249,7 @@ mod tests {
     #[test_case(u64::MAX, false; "does not fit")]
     fn settlement_lock_times_are_heights(height: u64, is_valid: bool) {
         let height = BitcoinBlockHeight::from(height);
-        match settlement_lock_time(height) {
+        match sweep_lock_time(OpReturnVersion::V3, height) {
             Ok(lock_time) => {
                 assert!(is_valid);
                 assert_eq!(u64::from(lock_time.to_consensus_u32()), *height);
@@ -4285,7 +4292,8 @@ mod tests {
             last_fees: None,
             op_return_version: OpReturnVersion::V3,
             magic_bytes: *b"T3",
-            lock_time: settlement_lock_time(SETTLEMENT_SIGNING_HEIGHT.into()).unwrap(),
+            lock_time: sweep_lock_time(OpReturnVersion::V3, SETTLEMENT_SIGNING_HEIGHT.into())
+                .unwrap(),
         }
     }
 

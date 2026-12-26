@@ -211,22 +211,18 @@ impl PgRead {
         .map_err(Error::SqlxQuery)
     }
 
-    /// Return the first settlement sweep on the canonical chain confirmed
-    /// at or above `min_height`, and the signers' UTXO it spent.
-    ///
-    /// Sweeps chain through the signers' UTXO, so the first one is the one
-    /// that does not spend the output of another settlement sweep.
-    async fn get_first_settlement_sweep<'e, E>(
+    async fn get_last_settlement_sweep<'e, E>(
         executor: &'e mut E,
         chain_tip: &model::BitcoinBlockHash,
         min_height: BitcoinBlockHeight,
-    ) -> Result<Option<model::FirstSettlementSweep>, Error>
+        max_height: BitcoinBlockHeight,
+    ) -> Result<Option<model::SettlementSweep>, Error>
     where
         &'e mut E: sqlx::PgExecutor<'e>,
     {
-        sqlx::query_as::<_, model::FirstSettlementSweep>(
+        sqlx::query_as::<_, model::SettlementSweep>(
             r#"
-            WITH settlement_sweeps AS (
+            WITH transactions AS (
                 SELECT
                     bt.txid
                   , canonical.block_height
@@ -234,37 +230,94 @@ impl PgRead {
                 FROM bitcoin_blockchain_until($1, $2) AS canonical
                 JOIN sbtc_signer.bitcoin_transactions AS bt
                   ON bt.block_hash = canonical.block_hash
-                WHERE canonical.block_height >= $2
-                  AND sbtc_signer.is_settlement_sweep(bt.txid)
+                WHERE canonical.block_height BETWEEN $2 AND $3
             )
             SELECT
-                input.prevout_txid
-              , input.prevout_output_index
-              , input.amount
-              , prevout_block.block_height AS prevout_block_height
-              , sweep.block_height AS sweep_block_height
-              , sweep.block_hash AS sweep_block_hash
-            FROM settlement_sweeps AS sweep
-            JOIN sbtc_signer.bitcoin_tx_inputs AS input
-              ON input.txid = sweep.txid
-             AND input.prevout_type = 'signers_input'
-            JOIN sbtc_signer.bitcoin_transactions AS prevout_tx
-              ON prevout_tx.txid = input.prevout_txid
-            JOIN sbtc_signer.bitcoin_blocks AS prevout_block
-              ON prevout_block.block_hash = prevout_tx.block_hash
-             AND prevout_block.is_canonical
-            WHERE NOT EXISTS (
+                sweep.txid
+              , bto.amount
+              , sweep.block_height
+              , sweep.block_hash
+            FROM transactions AS sweep
+            JOIN sbtc_signer.bitcoin_tx_outputs AS bto
+              ON bto.txid = sweep.txid
+             AND bto.output_type = 'signers_output'
+            WHERE sbtc_signer.is_settlement_sweep(sweep.txid)
+              AND NOT EXISTS (
                 SELECT 1
-                FROM settlement_sweeps AS parent
-                WHERE parent.txid = input.prevout_txid
-            )
-            ORDER BY sweep.block_height ASC
+                FROM sbtc_signer.bitcoin_tx_inputs AS bti
+                JOIN transactions AS spender
+                  ON spender.txid = bti.txid
+                WHERE bti.prevout_txid = bto.txid
+                  AND bti.prevout_output_index = bto.output_index
+              )
+            ORDER BY sweep.block_height DESC
             LIMIT 1
             "#,
         )
         .bind(chain_tip)
         .bind(i64::try_from(min_height).map_err(Error::ConversionDatabaseInt)?)
+        .bind(i64::try_from(max_height).map_err(Error::ConversionDatabaseInt)?)
         .fetch_optional(executor)
+        .await
+        .map_err(Error::SqlxQuery)
+    }
+
+    async fn get_swept_deposits<'e, E>(
+        executor: &'e mut E,
+        chain_tip: &model::BitcoinBlockHash,
+        min_height: BitcoinBlockHeight,
+    ) -> Result<Vec<model::SweptDeposit>, Error>
+    where
+        &'e mut E: sqlx::PgExecutor<'e>,
+    {
+        sqlx::query_as::<_, model::SweptDeposit>(
+            r#"
+            SELECT
+                bti.prevout_txid AS txid
+              , bti.prevout_output_index AS output_index
+              , dr.recipient
+              , canonical.block_height AS sweep_block_height
+            FROM bitcoin_blockchain_until($1, $2) AS canonical
+            JOIN sbtc_signer.bitcoin_transactions AS bt
+              ON bt.block_hash = canonical.block_hash
+            JOIN sbtc_signer.bitcoin_tx_inputs AS bti
+              ON bti.txid = bt.txid
+             AND bti.prevout_type = 'deposit'
+            LEFT JOIN sbtc_signer.deposit_requests AS dr
+              ON dr.txid = bti.prevout_txid
+             AND dr.output_index = bti.prevout_output_index
+            "#,
+        )
+        .bind(chain_tip)
+        .bind(i64::try_from(min_height).map_err(Error::ConversionDatabaseInt)?)
+        .fetch_all(executor)
+        .await
+        .map_err(Error::SqlxQuery)
+    }
+
+    async fn get_swept_withdrawals<'e, E>(
+        executor: &'e mut E,
+        chain_tip: &model::BitcoinBlockHash,
+        min_height: BitcoinBlockHeight,
+    ) -> Result<Vec<model::SweptWithdrawal>, Error>
+    where
+        &'e mut E: sqlx::PgExecutor<'e>,
+    {
+        sqlx::query_as::<_, model::SweptWithdrawal>(
+            r#"
+            SELECT
+                bwto.request_id
+              , canonical.block_height AS sweep_block_height
+            FROM bitcoin_blockchain_until($1, $2) AS canonical
+            JOIN sbtc_signer.bitcoin_transactions AS bt
+              ON bt.block_hash = canonical.block_hash
+            JOIN sbtc_signer.bitcoin_withdrawal_tx_outputs AS bwto
+              ON bwto.txid = bt.txid
+            "#,
+        )
+        .bind(chain_tip)
+        .bind(i64::try_from(min_height).map_err(Error::ConversionDatabaseInt)?)
+        .fetch_all(executor)
         .await
         .map_err(Error::SqlxQuery)
     }
@@ -2730,7 +2783,6 @@ impl PgRead {
              AND cde.output_index = deposit_req.output_index
             LEFT JOIN stacks_blockchain AS sb
               ON sb.block_hash = cde.block_hash
-            WHERE NOT sbtc_signer.is_settlement_sweep(bc_trx.txid)
             GROUP BY
                 bc_trx.txid
               , bc_trx.block_hash
@@ -2853,7 +2905,6 @@ impl PgRead {
                 LEFT JOIN completed_withdrawals AS cw
                   ON cw.request_id = sw.request_id
                 WHERE cw.request_id IS NULL
-                  AND NOT sbtc_signer.is_settlement_sweep(sw.sweep_txid)
         "#,
         )
         .bind(bitcoin_chain_tip)
@@ -3035,17 +3086,37 @@ impl DbRead for PgStore {
         .await
     }
 
-    async fn get_first_settlement_sweep(
+    async fn get_last_settlement_sweep(
         &self,
         chain_tip: &model::BitcoinBlockHash,
         min_height: BitcoinBlockHeight,
-    ) -> Result<Option<model::FirstSettlementSweep>, Error> {
-        PgRead::get_first_settlement_sweep(
+        max_height: BitcoinBlockHeight,
+    ) -> Result<Option<model::SettlementSweep>, Error> {
+        PgRead::get_last_settlement_sweep(
             self.get_connection().await?.as_mut(),
             chain_tip,
             min_height,
+            max_height,
         )
         .await
+    }
+
+    async fn get_swept_deposits(
+        &self,
+        chain_tip: &model::BitcoinBlockHash,
+        min_height: BitcoinBlockHeight,
+    ) -> Result<Vec<model::SweptDeposit>, Error> {
+        PgRead::get_swept_deposits(self.get_connection().await?.as_mut(), chain_tip, min_height)
+            .await
+    }
+
+    async fn get_swept_withdrawals(
+        &self,
+        chain_tip: &model::BitcoinBlockHash,
+        min_height: BitcoinBlockHeight,
+    ) -> Result<Vec<model::SweptWithdrawal>, Error> {
+        PgRead::get_swept_withdrawals(self.get_connection().await?.as_mut(), chain_tip, min_height)
+            .await
     }
 
     async fn get_bitcoin_block(
@@ -3555,13 +3626,35 @@ impl DbRead for PgTransaction<'_> {
         .await
     }
 
-    async fn get_first_settlement_sweep(
+    async fn get_last_settlement_sweep(
         &self,
         chain_tip: &model::BitcoinBlockHash,
         min_height: BitcoinBlockHeight,
-    ) -> Result<Option<model::FirstSettlementSweep>, Error> {
-        PgRead::get_first_settlement_sweep(self.tx.lock().await.as_mut(), chain_tip, min_height)
-            .await
+        max_height: BitcoinBlockHeight,
+    ) -> Result<Option<model::SettlementSweep>, Error> {
+        PgRead::get_last_settlement_sweep(
+            self.tx.lock().await.as_mut(),
+            chain_tip,
+            min_height,
+            max_height,
+        )
+        .await
+    }
+
+    async fn get_swept_deposits(
+        &self,
+        chain_tip: &model::BitcoinBlockHash,
+        min_height: BitcoinBlockHeight,
+    ) -> Result<Vec<model::SweptDeposit>, Error> {
+        PgRead::get_swept_deposits(self.tx.lock().await.as_mut(), chain_tip, min_height).await
+    }
+
+    async fn get_swept_withdrawals(
+        &self,
+        chain_tip: &model::BitcoinBlockHash,
+        min_height: BitcoinBlockHeight,
+    ) -> Result<Vec<model::SweptWithdrawal>, Error> {
+        PgRead::get_swept_withdrawals(self.tx.lock().await.as_mut(), chain_tip, min_height).await
     }
 
     async fn get_bitcoin_block(

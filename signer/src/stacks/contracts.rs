@@ -47,7 +47,6 @@ use crate::MAX_KEYS;
 use crate::ROTATION_READINESS_MARGIN;
 use crate::WITHDRAWAL_BLOCKS_EXPIRY;
 use crate::bitcoin::BitcoinInteract as _;
-use crate::bitcoin::op_return::OpReturnVersion;
 use crate::bitcoin::utxo::FeeAssessmentError;
 use crate::bitcoin::validation::WithdrawalRequestStatus;
 use crate::config::SignerConfig;
@@ -61,9 +60,8 @@ use crate::stacks::settlement::ActivateSettlement;
 use crate::stacks::settlement::RejectExpiredWithdrawal;
 use crate::stacks::settlement::SettleCall;
 use crate::stacks::settlement::SettlementContractDeploy;
-use crate::stacks::settlement::find_swept_deposit;
 use crate::stacks::wallet::SignerWallet;
-use crate::storage::DbRead as _;
+use crate::storage::DbRead;
 use crate::storage::model::BitcoinBlockHash;
 use crate::storage::model::BitcoinBlockHeight;
 use crate::storage::model::BitcoinBlockRef;
@@ -552,8 +550,8 @@ impl AsContractCall for CompleteDepositV1 {
     ///
     ///  1. That the smart contract deployer matches the deployer in our
     ///     context.
-    ///  2. That the signer has the deposit request in its database, or gets
-    ///     it from Emily and the deposit's output commits to it.
+    ///  2. That the signer has a record of the deposit request in its list
+    ///     of deposit requests.
     ///  3. That the signer sweep transaction is on the canonical bitcoin
     ///     blockchain.
     ///  4. That the sweep transaction uses the indicated deposit outpoint
@@ -593,9 +591,10 @@ impl AsContractCall for CompleteDepositV1 {
         }
 
         // Covers points 3-4 & 9
-        let (fee, tx_out) = self.validate_sweep_tx(ctx, req_ctx).await?;
+        let fee = self.validate_sweep_tx(ctx, req_ctx).await?;
+        let db = ctx.get_storage();
         // Covers points 1-2 & 5-8
-        self.validate_vars(ctx, req_ctx, fee, &tx_out).await
+        self.validate_vars(&db, req_ctx, fee).await
     }
 }
 
@@ -607,8 +606,8 @@ impl CompleteDepositV1 {
     /// docs of [`CompleteDepositV1::validate`]):
     /// 1. That the smart contract deployer matches the deployer in our
     ///    context.
-    /// 2. That the signer has the deposit request in its database, or gets
-    ///    it from Emily and the deposit's output commits to it.
+    /// 2. That the signer has a record of the deposit request in its list
+    ///    of deposit requests.
     /// 5. That the recipients in the transaction matches that of the
     ///    deposit request.
     /// 6. That the amount to mint is above the dust amount.
@@ -616,32 +615,27 @@ impl CompleteDepositV1 {
     /// 8. That the fee is less than the specified max-fee.
     ///
     /// The `fee` input variable is our calculation of the assessed fee for
-    /// the deposit, and `tx_out` is the deposit's output.
-    async fn validate_vars<C>(
-        &self,
-        ctx: &C,
-        req_ctx: &ReqContext,
-        fee: Amount,
-        tx_out: &TxOut,
-    ) -> Result<(), Error>
+    /// the deposit.
+    async fn validate_vars<S>(&self, db: &S, req_ctx: &ReqContext, fee: Amount) -> Result<(), Error>
     where
-        C: Context + Send + Sync,
+        S: DbRead + Send + Sync,
     {
         // 1. That the smart contract deployer matches the deployer in our
         //    context.
         if self.deployer != req_ctx.deployer {
             return Err(DepositErrorMsg::DeployerMismatch.into_error(req_ctx, self));
         }
-        // 2. Check that the signer has the deposit request, or can get it
-        //    from Emily and verify it.
-        let request = find_swept_deposit(ctx, self.outpoint, tx_out).await?;
-        let Some(deposit_request) = request else {
+        // 2. Check that the signer has a record of the deposit request
+        //    from our list of deposit requests.
+        let txid = self.outpoint.txid.into();
+        let output_index = self.outpoint.vout;
+        let Some(deposit_request) = db.get_deposit_request(&txid, output_index).await? else {
             return Err(DepositErrorMsg::RequestMissing.into_error(req_ctx, self));
         };
 
         // 5. Check that the recipients in the transaction matches that of
         //    the deposit request.
-        if self.recipient != deposit_request.recipient {
+        if &self.recipient != deposit_request.recipient.deref() {
             return Err(DepositErrorMsg::RecipientMismatch.into_error(req_ctx, self));
         }
         // 6. Check that the amount to mint is above the dust amount
@@ -674,14 +668,7 @@ impl CompleteDepositV1 {
     ///    outpoint as an input.
     /// 9. That the first input into the sweep transaction is the signers'
     ///    UTXO.
-    ///
-    /// It returns the fee assessed for the deposit and the deposit's
-    /// output.
-    async fn validate_sweep_tx<C>(
-        &self,
-        ctx: &C,
-        req_ctx: &ReqContext,
-    ) -> Result<(Amount, TxOut), Error>
+    async fn validate_sweep_tx<C>(&self, ctx: &C, req_ctx: &ReqContext) -> Result<Amount, Error>
     where
         C: Context + Send + Sync,
     {
@@ -709,9 +696,6 @@ impl CompleteDepositV1 {
             .await?;
         if !in_canonical_bitcoin_blockchain {
             return Err(DepositErrorMsg::SweepTransactionReorged.into_error(req_ctx, self));
-        }
-        if OpReturnVersion::from_tx(&sweep_tx.tx).is_some_and(|v| v.commits_to_settlement()) {
-            return Err(DepositErrorMsg::SettlementSweep.into_error(req_ctx, self));
         }
         // 4. Check that the sweep transaction uses the indicated deposit
         //    outpoint as an input. Fee assessment also distinguishes a missing
@@ -747,22 +731,7 @@ impl CompleteDepositV1 {
             return Err(DepositErrorMsg::InvalidSweep.into_error(req_ctx, self));
         }
 
-        // There is a `vin` entry for each input, in the same order, and we
-        // know that one of the inputs spends the deposit.
-        let tx_out = sweep_tx
-            .tx
-            .input
-            .iter()
-            .zip(&sweep_tx.vin)
-            .find(|(input, _)| input.previous_output == self.outpoint)
-            .and_then(|(_, vin)| vin.prevout.as_ref())
-            .map(|prevout| TxOut {
-                value: prevout.value,
-                script_pubkey: prevout.script_pubkey.script.clone(),
-            })
-            .ok_or_else(|| Error::BitcoinTxMissingFields(sweep_tx.compute_txid()))?;
-
-        Ok((assessed_fee, tx_out))
+        Ok(assessed_fee)
     }
 }
 
@@ -827,12 +796,10 @@ pub enum DepositErrorMsg {
     /// records.
     #[error("recipient did not match the recipient in our deposit request")]
     RecipientMismatch,
-    /// Neither we nor Emily have a record of the deposit request.
-    #[error("no record of the deposit request in our database or in emily")]
+    /// We do not have a record of the deposit request in our list of
+    /// pending and accepted deposit requests.
+    #[error("no record of deposit request in pending and accepted deposit requests")]
     RequestMissing,
-    /// The sweep is a settlement sweep, which `sbtc-settlement` settles.
-    #[error("the sweep must be settled through sbtc-settlement")]
-    SettlementSweep,
     /// The sweep transaction that included the deposit request is missing
     /// from our records.
     #[error("sweep transaction not found")]
@@ -1088,9 +1055,6 @@ impl AcceptWithdrawalV1 {
         if !in_canonical_bitcoin_blockchain {
             return Err(WithdrawalErrorMsg::SweepTransactionReorged.into_error(req_ctx, self));
         }
-        if OpReturnVersion::from_tx(&sweep_tx.tx).is_some_and(|v| v.commits_to_settlement()) {
-            return Err(WithdrawalErrorMsg::SettlementSweep.into_error(req_ctx, self));
-        }
         // 4. That the sweep transaction has the UTXO indicated by the
         //    outpoint. Fee assessment also distinguishes an invalid output
         //    index from missing RPC fee data or an invalid sweep OP_RETURN.
@@ -1230,9 +1194,6 @@ pub enum WithdrawalErrorMsg {
     /// pending and accepted withdrawal requests.
     #[error("no record of withdrawal request in pending and accepted withdrawal requests")]
     RequestMissing,
-    /// The sweep is a settlement sweep, which `sbtc-settlement` settles.
-    #[error("the sweep must be settled through sbtc-settlement")]
-    SettlementSweep,
     /// The sweep transaction that included the withdrawal request is missing
     /// from our records.
     #[error("sweep transaction for withdrawal request not found")]

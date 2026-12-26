@@ -82,12 +82,27 @@ impl DbRead for SharedStore {
                     .map(|block| (block.block_height, reference.txid))
             }))
     }
-    async fn get_first_settlement_sweep(
+    async fn get_last_settlement_sweep(
         &self,
         _chain_tip: &model::BitcoinBlockHash,
         _min_height: BitcoinBlockHeight,
-    ) -> Result<Option<model::FirstSettlementSweep>, Error> {
-        unimplemented!()
+        _max_height: BitcoinBlockHeight,
+    ) -> Result<Option<model::SettlementSweep>, Error> {
+        unimplemented!("can only be tested using integration tests for now.");
+    }
+    async fn get_swept_deposits(
+        &self,
+        _chain_tip: &model::BitcoinBlockHash,
+        _min_height: BitcoinBlockHeight,
+    ) -> Result<Vec<model::SweptDeposit>, Error> {
+        unimplemented!("can only be tested using integration tests for now.");
+    }
+    async fn get_swept_withdrawals(
+        &self,
+        _chain_tip: &model::BitcoinBlockHash,
+        _min_height: BitcoinBlockHeight,
+    ) -> Result<Vec<model::SweptWithdrawal>, Error> {
+        unimplemented!("can only be tested using integration tests for now.");
     }
     async fn get_bitcoin_block(
         &self,
@@ -990,13 +1005,30 @@ impl DbRead for InMemoryTransaction {
             .get_canonical_sweep_spending(chain_tip, min_height, prevout)
             .await
     }
-    async fn get_first_settlement_sweep(
+    async fn get_last_settlement_sweep(
         &self,
         chain_tip: &model::BitcoinBlockHash,
         min_height: BitcoinBlockHeight,
-    ) -> Result<Option<model::FirstSettlementSweep>, Error> {
+        max_height: BitcoinBlockHeight,
+    ) -> Result<Option<model::SettlementSweep>, Error> {
         self.store
-            .get_first_settlement_sweep(chain_tip, min_height)
+            .get_last_settlement_sweep(chain_tip, min_height, max_height)
+            .await
+    }
+    async fn get_swept_deposits(
+        &self,
+        chain_tip: &model::BitcoinBlockHash,
+        min_height: BitcoinBlockHeight,
+    ) -> Result<Vec<model::SweptDeposit>, Error> {
+        self.store.get_swept_deposits(chain_tip, min_height).await
+    }
+    async fn get_swept_withdrawals(
+        &self,
+        chain_tip: &model::BitcoinBlockHash,
+        min_height: BitcoinBlockHeight,
+    ) -> Result<Vec<model::SweptWithdrawal>, Error> {
+        self.store
+            .get_swept_withdrawals(chain_tip, min_height)
             .await
     }
     async fn get_bitcoin_block(

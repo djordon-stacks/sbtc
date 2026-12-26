@@ -23,7 +23,6 @@ use crate::MIN_BITCOIN_FEE_RATE;
 use crate::WITHDRAWAL_BLOCKS_EXPIRY;
 use crate::WITHDRAWAL_EXPIRY_BUFFER;
 use crate::bitcoin::BitcoinInteract as _;
-use crate::bitcoin::op_return::OpReturnVersion;
 use crate::bitcoin::rpc::assess_mempool_sweep_transaction_fees;
 use crate::bitcoin::utxo;
 use crate::bitcoin::utxo::BitcoinSignerSet;
@@ -33,7 +32,7 @@ use crate::bitcoin::utxo::SignatureCollector;
 use crate::bitcoin::utxo::SignerUtxoKeySet;
 use crate::bitcoin::utxo::UnsignedMockTransaction;
 use crate::bitcoin::utxo::V2Input;
-use crate::bitcoin::utxo::settlement_lock_time;
+use crate::bitcoin::utxo::sweep_lock_time;
 use crate::config::NetworkKind;
 use crate::context::Context;
 use crate::context::P2PEvent;
@@ -88,7 +87,6 @@ use crate::stacks::settlement::SETTLEMENT_CONTRACTS;
 use crate::stacks::settlement::SettlementContractDeploy;
 use crate::stacks::settlement::SettlementUtxo;
 use crate::stacks::settlement::UnsettledSweep;
-use crate::stacks::settlement::makes_settlement_sweeps;
 use crate::stacks::wallet::MultisigTx;
 use crate::stacks::wallet::SignerWallet;
 use crate::storage::DbRead;
@@ -103,7 +101,6 @@ use sbtc::WITHDRAWAL_MIN_CONFIRMATIONS;
 use sbtc::derive_signing_public_key;
 
 use bitcoin::Witness;
-use bitcoin::absolute::LockTime;
 use bitcoin::hashes::Hash as _;
 use wsts::net::SignatureType;
 use wsts::state_machine::OperationResult as WstsOperationResult;
@@ -117,14 +114,6 @@ const REJECTION_REASON_CONFLICTING_NONCE_IN_MEMPOOL: &str = "ConflictingNonceInM
 /// The most `settle` calls to submit in a tenure. Stacks nodes keep at most
 /// 25 pending transactions from an account in their mempool.
 const MAX_SETTLES_PER_TENURE: usize = 25;
-
-/// The longest to wait in a tenure for the original contracts to complete
-/// the last requests before activating the settlement contracts. If it takes
-/// longer, the next coordinator tries again.
-const COMPLETION_WAIT_MAX_DURATION: Duration = Duration::from_secs(60);
-
-/// How often to check whether those requests are completed.
-const COMPLETION_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 /// The target confirmation block used in case of package construction retry.
 ///
@@ -539,10 +528,11 @@ where
     }
 
     /// Have the signers call `activate`, which moves the protocol to the
-    /// settlement contracts, once a settlement sweep has confirmed.
+    /// settlement contracts.
     ///
-    /// The original contracts cannot complete requests after that, so this
-    /// first waits for the completions that this tenure submitted.
+    /// The settlement contracts start after the last settlement sweep with
+    /// everything up to it completed, so this does not wait for the
+    /// completions that this tenure submitted.
     async fn activate_settlement(
         &mut self,
         chain_tip: &model::BitcoinBlockRef,
@@ -564,11 +554,12 @@ where
             deployer: config.deployer.clone(),
         };
         let Some(call) = settlement::activate_call(&self.context, chain_tip).await? else {
-            tracing::info!("no settlement sweep has confirmed yet; not activating settlement");
+            tracing::info!(
+                "no settlement sweep has everything up to it completed; not activating settlement"
+            );
             return Ok(());
         };
 
-        self.wait_for_completions(&req_ctx).await?;
         // Every signer runs these checks, so there is no point asking them
         // to sign until we pass them ourselves.
         call.validate(&self.context, &req_ctx).await?;
@@ -576,34 +567,6 @@ where
         let contract_tx = ContractCall::ActivateSettlement(Box::new(call)).into();
         self.submit_multisig(&chain_tip.block_hash, contract_tx, wallet)
             .await?;
-        Ok(())
-    }
-
-    /// Wait for the original contracts to complete every request in a
-    /// confirmed sweep that is not a settlement sweep. This returns an error
-    /// if that takes too long, or if there is a new Bitcoin block.
-    async fn wait_for_completions(&self, req_ctx: &ReqContext) -> Result<(), Error> {
-        let start = tokio::time::Instant::now();
-        let mut has_waited = false;
-        loop {
-            match settlement::check_swept_requests_completed(&self.context, req_ctx).await {
-                Ok(()) => break,
-                Err(error @ Error::SweptRequestsNotCompleted { .. }) => {
-                    let has_new_tip =
-                        self.context.state().bitcoin_chain_tip() != Some(req_ctx.chain_tip);
-                    if has_new_tip || start.elapsed() >= COMPLETION_WAIT_MAX_DURATION {
-                        return Err(error);
-                    }
-                }
-                Err(error) => return Err(error),
-            }
-            has_waited = true;
-            tokio::time::sleep(COMPLETION_POLL_INTERVAL).await;
-        }
-        // Give the other signers' Stacks nodes time to get the same block.
-        if has_waited {
-            tokio::time::sleep(COMPLETION_POLL_INTERVAL).await;
-        }
         Ok(())
     }
 
@@ -2500,6 +2463,7 @@ where
             .config()
             .signer
             .op_return_version(chain_tip.block_height);
+        let lock_time = sweep_lock_time(op_return_version, chain_tip.block_height)?;
 
         // We still need to send these to the other signers, since they may
         // not have upgraded their binaries yet.
@@ -2512,7 +2476,7 @@ where
             last_fees,
             op_return_version,
             magic_bytes: *b"T3",
-            lock_time: LockTime::ZERO,
+            lock_time,
         })
     }
 
@@ -2838,15 +2802,10 @@ where
             return Ok(None);
         }
 
-        // Get the current signers' BTC state. From the settlement
-        // activation height, sweeps commit to their settlement data.
-        let mut signer_state = self
+        // Get the current signers' BTC state.
+        let signer_state = self
             .get_btc_state(bitcoin_chain_tip, &signer_set.output_key_set())
             .await?;
-        if makes_settlement_sweeps(&self.context, bitcoin_chain_tip.block_height) {
-            signer_state.op_return_version = OpReturnVersion::V3;
-            signer_state.lock_time = settlement_lock_time(bitcoin_chain_tip.block_height)?;
-        }
 
         // The signers' UTXO may be locked by an older key set, so the
         // current signer set's threshold doesn't tell us how many votes
@@ -3298,6 +3257,7 @@ mod tests {
     use crate::testing::transaction_coordinator::TestEnvironment;
     use crate::transaction_signer::STACKS_SIGN_REQUEST_LRU_SIZE;
     use crate::transaction_signer::TxSignerEventLoop;
+    use bitcoin::absolute::LockTime;
 
     use std::num::NonZeroUsize;
 
@@ -3524,6 +3484,7 @@ mod tests {
                 settings.signer.bootstrap_signing_set =
                     std::iter::once(settings.signer.public_key()).collect();
                 settings.signer.settlement = Some(SettlementConfig {
+                    sweep_height: 0_u64.into(),
                     activation_height: 0_u64.into(),
                     deployer: None,
                 });
@@ -4319,6 +4280,7 @@ mod tests {
                 settings.signer.bootstrap_signatures_required = 2;
                 settings.signer.dkg_disable_block_height = Some(0u64.into());
                 settings.signer.settlement = Some(SettlementConfig {
+                    sweep_height: 0u64.into(),
                     activation_height: 0u64.into(),
                     deployer: None,
                 });

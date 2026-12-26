@@ -2907,7 +2907,6 @@ export const contracts = {
               ],
             },
           },
-          { name: "sweep-height", type: "uint128" },
           { name: "burn-hash", type: { buffer: { length: 32 } } },
         ],
         outputs: { type: { response: { ok: "bool", error: "uint128" } } },
@@ -2922,7 +2921,6 @@ export const contracts = {
             },
             "utxo"
           >,
-          sweepHeight: TypedAbiArg<number | bigint, "sweepHeight">,
           burnHash: TypedAbiArg<Uint8Array, "burnHash">,
         ],
         Response<boolean, bigint>

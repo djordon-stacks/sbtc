@@ -410,9 +410,18 @@ impl Validatable for EmilyClientConfig {
 /// See `contracts/SETTLEMENT.md`.
 #[derive(Deserialize, Clone, Debug)]
 pub struct SettlementConfig {
-    /// The Bitcoin height from which the signers make settlement sweeps
-    /// and move the protocol to the settlement contracts. They deploy the
-    /// contracts before then, as soon as this is configured.
+    /// The Bitcoin chain-tip height from which every sweep that the signers
+    /// make is a settlement sweep. The original contracts complete their
+    /// requests until the settlement contracts are active.
+    ///
+    /// All signers need the same height, since they rebuild each sweep
+    /// before they sign it.
+    pub sweep_height: BitcoinBlockHeight,
+    /// The Bitcoin height from which the signers move the protocol to the
+    /// settlement contracts, once every request up to and including those
+    /// in the first settlement sweep is completed. This must be at or above
+    /// `sweep_height`. They deploy the contracts before then, as soon as
+    /// this is configured.
     pub activation_height: BitcoinBlockHeight,
     /// The address that deploys the settlement contracts. Defaults to
     /// `signer.deployer`. The signers can only deploy them when their
@@ -547,6 +556,16 @@ impl Validatable for SignerConfig {
             return Err(ConfigError::Message(err.to_string()));
         }
 
+        if let Some(settlement) = &self.settlement
+            && settlement.activation_height < settlement.sweep_height
+        {
+            let err = SignerConfigError::SettlementActivationBeforeSweeps {
+                activation_height: *settlement.activation_height,
+                sweep_height: *settlement.sweep_height,
+            };
+            return Err(ConfigError::Message(err.to_string()));
+        }
+
         for deployer in [&self.deployer, &self.settlement_deployer()] {
             if deployer.is_mainnet() != self.network.is_mainnet() {
                 let err = SignerConfigError::NetworkDeployerMismatch;
@@ -666,7 +685,14 @@ impl SignerConfig {
     /// Return the `OP_RETURN` version for sweeps proposed on top of a
     /// Bitcoin chain tip at the given height.
     pub fn op_return_version(&self, chain_tip_height: BitcoinBlockHeight) -> OpReturnVersion {
-        if chain_tip_height >= self.even_fees_block_height() {
+        let makes_settlement_sweeps = self
+            .settlement
+            .as_ref()
+            .is_some_and(|config| chain_tip_height >= config.sweep_height);
+
+        if makes_settlement_sweeps {
+            OpReturnVersion::V3
+        } else if chain_tip_height >= self.even_fees_block_height() {
             OpReturnVersion::V2
         } else {
             OpReturnVersion::V1
@@ -1615,11 +1641,57 @@ mod tests {
         assert!(!settings.signer.is_settlement_activated(100_u64.into()));
 
         settings.signer.settlement = Some(SettlementConfig {
+            sweep_height: 90_u64.into(),
             activation_height: 100_u64.into(),
             deployer: None,
         });
         assert!(!settings.signer.is_settlement_activated(99_u64.into()));
         assert!(settings.signer.is_settlement_activated(100_u64.into()));
+    }
+
+    /// The signers make settlement sweeps from the configured sweep height,
+    /// which can be before the activation height.
+    #[test_case(89, OpReturnVersion::V2; "before the sweep height")]
+    #[test_case(90, OpReturnVersion::V3; "at the sweep height")]
+    #[test_case(100, OpReturnVersion::V3; "at the activation height")]
+    fn settlement_sweeps_are_height_gated(chain_tip_height: u64, expected: OpReturnVersion) {
+        clear_env();
+        let mut settings = Settings::new_from_default_config().unwrap();
+        settings.signer.even_fees_block_height = Some(0_u64.into());
+        settings.signer.settlement = Some(SettlementConfig {
+            sweep_height: 90_u64.into(),
+            activation_height: 100_u64.into(),
+            deployer: None,
+        });
+
+        let actual = settings.signer.op_return_version(chain_tip_height.into());
+        assert_eq!(actual, expected);
+    }
+
+    /// The signers cannot activate the settlement contracts before they
+    /// make settlement sweeps.
+    #[test_case(99, false; "activation before sweeps")]
+    #[test_case(100, true; "activation with sweeps")]
+    #[test_case(101, true; "activation after sweeps")]
+    fn settlement_heights_are_ordered(activation_height: u64, is_valid: bool) {
+        clear_env();
+        let mut settings = Settings::new_from_default_config().unwrap();
+        settings.signer.settlement = Some(SettlementConfig {
+            sweep_height: 100_u64.into(),
+            activation_height: activation_height.into(),
+            deployer: None,
+        });
+
+        let result = settings.validate();
+        if is_valid {
+            result.unwrap();
+        } else {
+            let expected = SignerConfigError::SettlementActivationBeforeSweeps {
+                activation_height,
+                sweep_height: 100,
+            };
+            assert_eq!(result.unwrap_err().to_string(), expected.to_string());
+        }
     }
 
     #[test]
@@ -1986,6 +2058,7 @@ mod tests {
 
         let address = StacksAddress::burn_address(is_mainnet);
         set_var("SIGNER_SIGNER__NETWORK", "regtest");
+        set_var("SIGNER_SIGNER__SETTLEMENT__SWEEP_HEIGHT", "100");
         set_var("SIGNER_SIGNER__SETTLEMENT__ACTIVATION_HEIGHT", "100");
         set_var("SIGNER_SIGNER__SETTLEMENT__DEPLOYER", address.to_string());
 

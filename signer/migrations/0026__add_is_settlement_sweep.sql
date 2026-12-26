@@ -1,5 +1,5 @@
--- Return whether a confirmed sweep is a settlement sweep, which
--- sbtc-settlement settles rather than sbtc-deposit and sbtc-withdrawal.
+-- Return whether a confirmed sweep is a settlement sweep, the only kind
+-- that sbtc-settlement can settle.
 --
 -- The OP_RETURN output of a settlement sweep pushes two magic bytes and
 -- then the version byte 3. The push is an OP_PUSHDATA1 (0x4c), which has a
